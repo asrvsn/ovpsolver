@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from itertools import combinations
 from dataclasses import dataclass, field
 from types import ModuleType
 
@@ -145,6 +146,100 @@ class RoundedRectangle(Rectangle):
         )
 
 
+@dataclass(frozen=True)
+class Polygon(OuterDomain):
+    """A simple polygon, given by its vertices in order around it.
+
+    One straight edge per consecutive pair of vertices, the last closing back to
+    the first, so the outline is ``len(vertices)`` curves, all of which
+    :func:`_tag_groups` registers as ``Sigma``. Either orientation, and
+    non-convex is fine. An outline that is not simple is refused before gmsh
+    sees it: a repeated vertex, an edge turning straight back along the one
+    before it, or two edges that meet anywhere but at the vertex they share.
+    Between them these also rule out zero area.
+    """
+
+    vertices: tuple[tuple[float, float], ...]
+
+    def __post_init__(self) -> None:
+        n = len(self.vertices)
+        if n < 3:
+            raise ValueError(f"a polygon needs at least three vertices, not {n}")
+        edges = self.edges()
+        # Consecutive edges a-b, b-c share b. They meet nowhere else unless c
+        # lies back along a-b, which crossing tests cannot see: those count the
+        # shared vertex as a meeting, so adjacent edges are left out of them.
+        for i, ((a, b), (_, c)) in enumerate(zip(edges, edges[1:] + edges[:1])):
+            if a == b:
+                raise ValueError(
+                    f"a polygon cannot repeat a vertex: {i} and {(i + 1) % n} are "
+                    f"both {a}"
+                )
+            along = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+            if orientation(a, b, c) == 0.0 and along < 0.0:
+                raise ValueError(
+                    f"a polygon cannot turn straight back on itself at vertex "
+                    f"{(i + 1) % n} {b}"
+                )
+        for i, j in combinations(range(n), 2):
+            if (j - i) % n in (1, n - 1):
+                continue
+            if segments_intersect(*edges[i], *edges[j]):
+                raise ValueError(
+                    f"a polygon cannot cross itself: edges {i} and {j} meet"
+                )
+
+    def build(self, gmsh: ModuleType) -> int:
+        points = [gmsh.model.occ.addPoint(x, y, 0.0) for x, y in self.vertices]
+        lines = [
+            gmsh.model.occ.addLine(start, end)
+            for start, end in zip(points, points[1:] + points[:1])
+        ]
+        loop = gmsh.model.occ.addCurveLoop(lines)
+        return _tag_groups(gmsh, gmsh.model.occ.addPlaneSurface([loop]))
+
+    def edges(self) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        """Each side as its two end vertices, the last closing back to the first."""
+
+        return list(zip(self.vertices, self.vertices[1:] + self.vertices[:1]))
+
+
+def orientation(
+    p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]
+) -> float:
+    """Twice the signed area of triangle ``p q r``: positive when it turns left."""
+
+    return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+
+def segments_intersect(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+) -> bool:
+    """Whether closed segments ``a b`` and ``c d`` share at least one point.
+
+    They cross if each straddles the other's line. Failing that, they can only
+    touch: an end of one lying on the other, which is collinear with it and
+    inside its bounding box.
+    """
+
+    def within(p, q, r) -> bool:
+        return all(min(p[k], q[k]) <= r[k] <= max(p[k], q[k]) for k in (0, 1))
+
+    o1, o2 = orientation(a, b, c), orientation(a, b, d)
+    o3, o4 = orientation(c, d, a), orientation(c, d, b)
+    if o1 * o2 < 0.0 and o3 * o4 < 0.0:
+        return True
+    return (
+        (o1 == 0.0 and within(a, b, c))
+        or (o2 == 0.0 and within(a, b, d))
+        or (o3 == 0.0 and within(c, d, a))
+        or (o4 == 0.0 and within(c, d, b))
+    )
+
+
 def disk(radius: float, center: Sequence[float] = (0.0, 0.0)) -> Disk:
     """A disk of the given radius, centred at the origin unless told otherwise."""
 
@@ -178,14 +273,22 @@ def rounded_rectangle(
     )
 
 
+def polygon(vertices: Sequence[Sequence[float]]) -> Polygon:
+    """A simple polygon, given by its vertices in order around it."""
+
+    return Polygon(vertices=tuple((float(x), float(y)) for x, y in vertices))
+
+
 __all__ = [
     "DOMAIN_TAG",
     "Disk",
     "OUTER_BOUNDARY_TAG",
     "OuterDomain",
+    "Polygon",
     "Rectangle",
     "RoundedRectangle",
     "disk",
+    "polygon",
     "rectangle",
     "rounded_rectangle",
 ]

@@ -2,7 +2,7 @@
 
 A transported variable may step only as far as its fastest-emptying cell can sustain
 its outflow
-(:meth:`~ovpsolver.phase_field_system.transport.Transported.cfl_limit`),
+(:meth:`~ovpsolver.phase_field_system.transport.Transported.step_bounds`),
 
     dt <= cfl min_K held_K / O_K,    held_K = int_K chi phi_K,
 
@@ -58,8 +58,9 @@ import numpy as np
 import ufl
 from dolfinx import fem
 
-from ...fem.elements.dg0 import dg0_emptying_times, dg0_outflow
+from ...fem.elements.dg0 import dg0_outflow
 from ...fem.reduce import assemble_nodal_values
+from ...solver.utils import largest_nonnegative_steps
 from .base import (
     FREE_FLUID,
     Diagnostic,
@@ -296,8 +297,8 @@ class Emptying(Diagnostic):
             held = assemble_nodal_values(held_form)
             own = assemble_nodal_values(own_form)
             flipped = assemble_nodal_values(flipped_form)
-            own_limit = cfl * dg0_emptying_times(held, own)
-            flipped_limit = cfl * dg0_emptying_times(held, flipped)
+            own_limit = cfl * largest_nonnegative_steps(held, own)
+            flipped_limit = cfl * largest_nonnegative_steps(held, flipped)
             return {
                 "value": saved[variable].cell_values(index),
                 "own": own,

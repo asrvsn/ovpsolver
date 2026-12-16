@@ -60,6 +60,7 @@ class Progress:
             )
         self._substeps = 0
         self._retries = 0
+        self._limited_by: str | None = None
         self._info: dict[str, str] = {}
 
     ## What the solver reports
@@ -83,6 +84,13 @@ class Progress:
 
     def retry(self) -> None:
         self._retries += 1
+
+    def limited(self, label: str | None) -> None:
+        """What made an accepted sub-step shorter than the rest of the macro
+        step, if anything: shown for the macro step as ``bound``, the latest."""
+
+        if label is not None:
+            self._limited_by = label
 
     def rate_solve(self, iterations: int) -> None:
         """How hard the rate solve was. Not how long: tqdm's own ``s/step`` says
@@ -117,9 +125,14 @@ class Progress:
                 self._info["retry"] = str(self._retries)
             else:
                 self._info.pop("retry", None)
+            if self._limited_by is not None:
+                self._info["bound"] = self._limited_by
+            else:
+                self._info.pop("bound", None)
             self.bar.set_postfix(self._info, refresh=False)
             self.bar.update(1)
         self._substeps = self._retries = 0
+        self._limited_by = None
 
     def close(self) -> None:
         if self.bar is not None:

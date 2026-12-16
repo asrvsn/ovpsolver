@@ -32,6 +32,7 @@ from dolfinx.fem import petsc as fem_petsc
 from dolfinx.mesh import Mesh, compute_midpoints
 from ufl.core.expr import Expr
 
+from ..reduce import value_packing
 from ..types import Function, FunctionSpace
 
 if TYPE_CHECKING:
@@ -480,47 +481,30 @@ def cell_scalars(function: Function) -> np.ndarray:
 
 
 def add_scaled_identity(function: Function, scale: np.ndarray) -> None:
-    """Add ``scale[cell] * I`` to every cell block of a square DG0 tensor field.
-
-    Supports both the dense ``(n, n)`` packing and the basix ``symmetry=True``
-    (column-major upper-triangular) packing by touching only the diagonal slots
-    of each cell's flattened block.
-    """
+    """Add ``scale[cell] * I`` to every cell block of a square DG0 tensor field,
+    in whichever packing its element stores (:func:`~ovpsolver.fem.reduce.value_packing`)."""
 
     rows, columns = function.ufl_shape
     if rows != columns:
         raise ValueError("add_scaled_identity requires a square tensor field")
-
-    values = cell_values(function)
-    block_size = values.shape[1]
-    if block_size == rows * columns:
-        diagonal = np.arange(rows) * (columns + 1)
-    elif block_size == rows * (rows + 1) // 2:
-        diagonal = np.array([j * (j + 1) // 2 + j for j in range(rows)])
-    else:
-        raise ValueError("unrecognised DG0 tensor packing")
-
-    values[:, diagonal] += np.asarray(scale)[:, None]
+    diagonal = value_packing(function.function_space).diagonal()
+    cell_values(function)[:, diagonal] += np.asarray(scale)[:, None]
 
 
 def add_scaled_kronecker_outer(
     function: Function, scale: np.ndarray, dim: int
 ) -> None:
-    """Add ``scale[cell] * vec(I) vec(I)^T`` to a symmetric ``(d^2, d^2)`` DG0 field.
+    """Add ``scale[cell] * vec(I) vec(I)^T`` to a ``(d^2, d^2)`` DG0 field.
 
     In the ``(a, c), (b, d)`` matricization that is the tensor
     ``delta^{ac} delta^{bd}``: one at every pair of the flattened diagonal indices
-    ``a * d + a``. Basix packs a symmetric block's entry ``(i, j)``, ``i <= j``, at
-    ``j (j + 1) / 2 + i``, each unordered pair once.
+    ``a * d + a``. Each stored slot once, so a symmetric element's slot for the
+    pair ``(i, j)`` gets the one entry it stands for, not both.
     """
 
-    values = cell_values(function)  # (num_cells, d^2 (d^2 + 1) / 2)
-    diag = [a * dim + a for a in range(dim)]  # the support of vec(I)
-    scale = np.asarray(scale)
-    for a in range(dim):
-        for b in range(a, dim):  # each unordered pair once
-            hi, lo = diag[b], diag[a]  # diag is increasing, so hi >= lo
-            values[:, hi * (hi + 1) // 2 + lo] += scale
+    support = np.arange(dim) * (dim + 1)  # the flattened diagonal, vec(I)
+    slots = value_packing(function.function_space)[np.ix_(support, support)]
+    cell_values(function)[:, np.unique(slots)] += np.asarray(scale)[:, None]
 
 
 def upwind_numerical_flux(
@@ -606,21 +590,6 @@ def dg0_outflow(
     return ufl.inner(positive_part(flux), test("+")) * dS + ufl.inner(
         positive_part(-flux), test("-")
     ) * dS
-
-
-def dg0_emptying_times(held: np.ndarray, lost: np.ndarray) -> np.ndarray:
-    """``held / lost`` per dof: how long each cell sustains its outflow before emptying.
-
-    The ratio whose minimum over the cells bounds the step. ``inf`` where nothing
-    leaves, since a cell losing nothing sets no bound; and a content already below
-    zero counts as empty rather than as a negative time, which would read as a
-    bound already satisfied.
-    """
-
-    times = np.full(np.shape(held), np.inf)
-    active = lost > 0.0
-    times[active] = np.maximum(held[active], 0.0) / lost[active]
-    return times
 
 
 def dg0_upwind_ibp(

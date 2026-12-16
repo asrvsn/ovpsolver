@@ -7,7 +7,8 @@
 ``reduce``
     the collective reductions a residual needs -- global minima, maxima and
     sums over the mesh partition -- so that a bound computed in parallel is the
-    same number as the one computed in serial.
+    same number as the one computed in serial; and a rank's own values, cell by
+    cell, in the layout the element stores them in.
 ``saveable``, ``save``
     what an owner offers to write, and the format a run is written in and read
     back from.

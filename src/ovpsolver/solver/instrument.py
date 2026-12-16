@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from mpi4py import MPI
 
     from ..fem.save import Saver
+    from ..phase_field_system.transport import StepBound
     from .onsager import ExcessRayleighian
     from .solver import PhaseFieldSolver
 
@@ -176,6 +178,9 @@ class Instrument:
         self._elapsed = 0.0
         self._steps = 0
         self._retries = 0
+        #: What made this macro step's sub-steps shorter than what was left of
+        #: it, by label, for the macro step's line.
+        self._limited: Counter[str] = Counter()
         self._described_linear_algebra = False
         #: Krylov iterations since the last rate solve was reported, and since the
         #: last Newton line, wherever in the solver tree they were taken; and the
@@ -333,9 +338,7 @@ class Instrument:
 
         problem.solver.setMonitor(monitor)
 
-    def selector_updated(
-        self, before: float, before_who: str, after: float, after_who: str
-    ) -> None:
+    def selector_updated(self, before: "StepBound", after: "StepBound") -> None:
         """The step bound, re-read once the solved velocity became the selector.
 
         Both numbers describe the *same* attempt -- same content, same flux
@@ -349,11 +352,11 @@ class Instrument:
 
         logger.debug(
             "selector updated: limit %.6e (%s) -> %.6e (%s), x%.3g",
-            before,
-            before_who,
-            after,
-            after_who,
-            (after / before) if before > 0.0 else float("inf"),
+            before.limit,
+            before.label,
+            after.limit,
+            after.label,
+            (after.limit / before.limit) if before.limit > 0.0 else float("inf"),
         )
 
     def rate_solve(self, dt: float, wall: float) -> None:
@@ -475,22 +478,37 @@ class Instrument:
 
     ## Per-step
 
-    def accepted(self, dt: float, limit: float, binding: str) -> None:
-        """One sub-step passed its checks. Report it, and what nearly stopped it.
+    def accepted(
+        self, dt: float, tightest: "StepBound | None", limited_by: str | None
+    ) -> None:
+        """One sub-step passed its checks. Report it, what nearly stopped it, and
+        what made it shorter than asked.
 
         The margin is the number to watch. A step running at the bound is one the
         driver is sizing, the intended regime; one far below it is being sized by
         something else, usually the macro step or a retry that overshot downwards.
+        A margin above one is the acceptance slack in use, which a strict bound
+        never allows.
+
+        ``limited_by`` is whatever made this sub-step shorter than the rest of
+        the macro step: the bound the previous step proposed from, a bound or a
+        failed solve that forced a retry, or the warm start. Tallied for the
+        macro step's line, which is where a run's binding condition is read.
         """
 
         self._steps += 1
-        margin = dt / limit if 0.0 < limit < np.inf else 0.0
+        if limited_by is not None:
+            self._limited[limited_by] += 1
+        limit = np.inf if tightest is None else tightest.limit
         logger.debug(
-            "substep dt=%.6e limit=%.6e margin=%.3f binding=%s",
+            "substep dt=%.6e limit=%.6e ceiling=%.6e margin=%.3f tightest=%s "
+            "limited_by=%s",
             dt,
             limit,
-            margin,
-            binding,
+            np.inf if tightest is None else tightest.ceiling,
+            dt / limit if 0.0 < limit < np.inf else 0.0,
+            "-" if tightest is None else tightest.label,
+            limited_by or "-",
         )
         if logger.isEnabledFor(logging.DEBUG):
             self.fields()
@@ -519,24 +537,25 @@ class Instrument:
         dt: float,
         cause: str,
         *,
-        limit: float | None = None,
-        binding: str | None = None,
+        bound: "StepBound | None" = None,
     ) -> None:
         """A sub-step was refused. Always INFO: retries are how the run reports
         that its step size is wrong, and a run spending most of its wall time on
         them looks fine at every other level of the log."""
 
         self._retries += 1
-        if limit is None:
+        if bound is None:
             logger.info("step_retry attempt=%d dt=%.6e cause=%s", attempt, dt, cause)
             return
         logger.info(
-            "step_retry attempt=%d dt=%.6e cause=%s limit=%.6e binding=%s",
+            "step_retry attempt=%d dt=%.6e cause=%s limit=%.6e ceiling=%.6e "
+            "binding=%s",
             attempt,
             dt,
             cause,
-            limit,
-            binding,
+            bound.limit,
+            bound.ceiling,
+            bound.label,
         )
 
     def diverged(self, failure: BaseException) -> None:
@@ -549,15 +568,22 @@ class Instrument:
         logger.debug("%s", failure)
 
     def macro_step(self, index: int, advanced: float, reached: float) -> None:
+        """One macro step is done, with what limited its sub-steps, if anything,
+        and how many times each did."""
+
         logger.info(
-            "macro_step index=%d advanced=%.6e time=%.6e substeps=%d retries=%d",
+            "macro_step index=%d advanced=%.6e time=%.6e substeps=%d retries=%d "
+            "limited_by=%s",
             index,
             advanced,
             reached,
             self._steps,
             self._retries,
+            ",".join(f"{label}({count})" for label, count in self._limited.items())
+            or "-",
         )
         self._steps = self._retries = 0
+        self._limited.clear()
 
     def finished(self, steps: int, reached: float) -> None:
         logger.info(

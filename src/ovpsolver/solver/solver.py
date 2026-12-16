@@ -54,7 +54,7 @@ from dolfinx.fem import petsc as fem_petsc
 from petsc4py import PETSc
 
 from ..fem.elements import ElementDomain, Solve, StaticElement
-from ..phase_field_system.transport import transport_step
+from ..phase_field_system.transport import StepBound, transport_step
 from . import progress
 from .instrument import Instrument
 from .onsager import ExcessRayleighian
@@ -79,19 +79,21 @@ if TYPE_CHECKING:
     from ..phase_field_system.transport import Transported
 
 
-#: How far above its reported transport bound a step may still be accepted.
+#: How far above a reported bound's limit a step may still be accepted.
 #:
-#: The reported bound is ``cfl_positive_transport`` times the outflow bound that
-#: actually preserves positivity, so a spec asking for ``0.7`` has already set
-#: three tenths aside. The slack is headroom against the bound *moving*: an
-#: accepted step proposes the bound it just measured, the next solve measures a
-#: slightly different one from slightly different velocities, and without it a
-#: step a hundredth of a per cent over is thrown away along with its solve.
+#: A transport bound's limit is ``cfl_positive_transport`` times the outflow
+#: bound that actually preserves positivity, so a spec asking for ``0.7`` has
+#: already set three tenths aside. The slack is headroom against the bound
+#: *moving*: an accepted step proposes the bound it just measured, the next solve
+#: measures a slightly different one from slightly different velocities, and
+#: without it a step a hundredth of a per cent over is thrown away along with its
+#: solve.
 #:
-#: Capped so it never reaches past the real bound: the allowance, in fractions of
-#: the outflow bound, is ``min(1, slack * cfl)``, so a spec that sets
-#: ``cfl_positive_transport`` close to one gets no slack rather than a step past
-#: the condition it asked for.
+#: Capped at each bound's ceiling, so it never reaches past the condition itself:
+#: a spec that sets ``cfl_positive_transport`` close to one gets no slack rather
+#: than a step past the condition it asked for, and a strict bound, whose limit
+#: is its ceiling, gets none at all. A strict bound is instead *proposed* this
+#: factor below its limit (:meth:`PhaseFieldSolver._substep`).
 CFL_ACCEPTANCE_SLACK = 1.1
 
 
@@ -141,7 +143,10 @@ class PhaseFieldSolver:
         resume: "Resume | None" = None,
     ) -> None:
         self.system = system
-        self.parameters = parameters or TimesteppingParameters()
+        # The mixture's own by default: its variables read their CFL constants
+        # from there (Transported.step_bounds), and the driver must step by the
+        # same parameters they bound with.
+        self.parameters = parameters or system.solver_parameters.timestepping
         self.built = self._build(resume)
         self.instrument = Instrument(self)
         # Replaced for the duration of :meth:`watching`. A solver driven a step
@@ -155,9 +160,10 @@ class PhaseFieldSolver:
             system, system.solver_parameters.ovp_step, self.built.entity_maps
         )
         self.excess_rayleighian.attach(self.rate_problem)
-        # The bound the last accepted step reported, which is what sizes the
-        # next one. ``None`` until a step has been taken and checked. With it,
-        # whichever variable bound it, for the message if it collapses.
+        # The step the last accepted step's bounds propose, which is what sizes
+        # the next one. ``None`` until a step has been taken and checked. With
+        # it, the label of the bound that proposed it, for the log and for the
+        # message if it collapses.
         self._proposal: float | None = None
         self._binding = "nothing transported"
 
@@ -242,23 +248,38 @@ class PhaseFieldSolver:
 
         remaining = target
         while remaining > self.parameters.min_remainder_fraction * target:
-            remaining -= self._substep(min(remaining, self._propose()))
+            proposal = self._propose()
+            # What made this sub-step shorter than the rest of the macro step,
+            # if anything, for the log and the bar.
+            limited_by = None
+            if proposal < remaining:
+                limited_by = (
+                    "warm_start_dt" if self._proposal is None else self._binding
+                )
+            remaining -= self._substep(min(remaining, proposal), limited_by)
         return target - remaining
 
-    def cfl_allowance(self, limit: float) -> float:
-        """The largest step a reported bound is enforced at.
+    def step_bounds(self) -> list[StepBound]:
+        """Every condition the mixture's transported variables put on the step
+        just taken, each with its own ceiling and label."""
 
-        :data:`CFL_ACCEPTANCE_SLACK` above the bound, and never past the outflow
-        bound it is a fraction of. The step *proposed* is still the bound itself,
-        so the slack absorbs the bound moving rather than inviting a larger step;
-        and positivity is not relaxed, since an accepted step still goes through
-        :meth:`_check_nonnegative`.
+        return [
+            bound
+            for variable in self.built.transported
+            for bound in variable.step_bounds()
+        ]
+
+    def cfl_allowance(self, bound: StepBound) -> float:
+        """The largest step ``bound`` is enforced at.
+
+        :data:`CFL_ACCEPTANCE_SLACK` above its limit and never past its
+        ceiling, so a strict bound is enforced at its limit exactly. The slack
+        absorbs the bound moving between steps rather than inviting a larger
+        step, and positivity is not relaxed, since an accepted step still goes
+        through :meth:`_check_nonnegative`.
         """
 
-        cfl = float(self.parameters.cfl_positive_transport)
-        if cfl <= 0.0:
-            return limit
-        return limit * min(CFL_ACCEPTANCE_SLACK, 1.0 / cfl)
+        return min(bound.limit * CFL_ACCEPTANCE_SLACK, bound.ceiling)
 
     def retry_step_size(self, dt: float, limit: float) -> float:
         """How small to go after a step was rejected for violating its bound.
@@ -479,10 +500,10 @@ class PhaseFieldSolver:
                 "the run stops rather than go on stepping without advancing"
             )
 
-    def _substep(self, dt: float) -> float:
+    def _substep(self, dt: float, limited_by: str | None = None) -> float:
         """Take one Lie-split sub-step, retrying smaller until it is admissible.
 
-        A step is refused for violating the bound it reports, or because the rate
+        A step is refused for violating any bound it reports, or because the rate
         solve failed to converge, which an oversized step is a routine way to
         cause: the convex split makes a step unconditionally descending, not
         unconditionally solvable. Either way the state goes back and a smaller
@@ -496,14 +517,16 @@ class PhaseFieldSolver:
         ``sigma_k`` replaced by the attempt's ``sigma_{k+1}``, once rather than
         iterated -- and every later rejection restores it with the state.
 
-        A retry shorter than ``min_dt`` stops the run (:meth:`_require_step`).
+        ``limited_by`` names what made ``dt`` shorter than the rest of the macro
+        step, if anything; a retry replaces it with what forced the retry. A
+        retry shorter than ``min_dt`` stops the run (:meth:`_require_step`).
         """
 
         saved = self.system.checkpoint()
         #: Whether the selector has been settled for this sub-step. Until it is,
         #: one rejection is allowed to improve it; after, it is held.
         frozen = False
-        limit, who = float("inf"), "nothing transported"
+        binding: StepBound | None = None
         for attempt in range(self.parameters.max_retries + 1):
             if attempt:
                 self._require_step(
@@ -518,31 +541,47 @@ class PhaseFieldSolver:
                 self.progress.retry()
                 self.system.restore(saved, keep_rates=not frozen)
                 dt *= self.parameters.retry_diverged_timestep_fraction
+                limited_by = f"diverged:{diverged.cause}"
                 continue
 
             with self.progress.during(progress.POST):
-                limit, who = self._cfl_limit()
-                if dt <= self.cfl_allowance(limit):
+                bounds = self.step_bounds()
+                violated = [b for b in bounds if dt > self.cfl_allowance(b)]
+                if not violated:
                     self._check_nonnegative()
-                    self._proposal, self._binding = limit, who
-                    self.instrument.accepted(dt, limit, who)
+                    # A strict bound has no slack to absorb its moving between
+                    # steps, so it is proposed a slack factor below its limit,
+                    # lest every step that follows a stiffening be retried.
+                    proposals = [
+                        (b.limit / CFL_ACCEPTANCE_SLACK if b.strict else b.limit, b)
+                        for b in bounds
+                    ]
+                    self._proposal, proposer = min(
+                        proposals, key=lambda pair: pair[0], default=(np.inf, None)
+                    )
+                    self._binding = (
+                        "nothing transported" if proposer is None else proposer.label
+                    )
+                    tightest = min(bounds, key=lambda b: b.limit, default=None)
+                    self.instrument.accepted(dt, tightest, limited_by)
+                    self.progress.limited(limited_by)
                     return dt
-            self.instrument.retry(attempt, dt, "cfl", limit=limit, binding=who)
+            binding = min(violated, key=lambda b: b.limit)
+            limited_by = binding.label
+            self.instrument.retry(attempt, dt, "cfl", bound=binding)
             self.progress.retry()
             if not frozen:
                 # The one update worth having. This attempt solved from the
                 # same pre-step state the retry will, so its velocity is a
                 # better selector than the one carried in from whenever a step
-                # was last accepted. Lagging it and re-assembling the bound
+                # was last accepted. Lagging it and re-assembling the bounds
                 # against the state this attempt consumed measures what the
                 # retry will actually face: same content, same magnitudes, the
                 # selector alone changed.
                 self.system.lag_rates()
-                updated, updated_who = self._cfl_limit()
-                self.instrument.selector_updated(
-                    limit, who, updated, updated_who
-                )
-                limit, who = updated, updated_who
+                updated = min(self.step_bounds(), key=lambda b: b.limit)
+                self.instrument.selector_updated(binding, updated)
+                binding = updated
             self.system.restore(saved, keep_rates=not frozen)
             if not frozen:
                 # Held from here on. The bound is a discontinuous function of
@@ -556,19 +595,25 @@ class PhaseFieldSolver:
                 # velocity and not the one before it.
                 saved = self.system.checkpoint()
                 frozen = True
-            if limit <= 0.0:
+            if binding.limit <= 0.0:
                 break
-            dt = self.retry_step_size(dt, limit)
+            dt = self.retry_step_size(dt, binding.limit)
 
-        if limit > 0.0:
+        if binding is None:
             raise RuntimeError(
                 f"no admissible sub-step after {self.parameters.max_retries} "
-                f"retries, down to dt={dt:.6e}, with {who} bounding it at "
-                f"{limit:.6e}"
+                f"retries, down to dt={dt:.6e}: the rate solve failed every time"
+            )
+        if binding.limit > 0.0:
+            raise RuntimeError(
+                f"no admissible sub-step after {self.parameters.max_retries} "
+                f"retries, down to dt={dt:.6e}, with {binding.label} bounding it "
+                f"at {binding.limit:.6e}"
             )
         raise RuntimeError(
-            f"{who} admits no positive step: a cell holds nothing while still "
-            "losing to outflow, so no reduction in dt keeps it non-negative"
+            f"{binding.label} admits no positive step: its condition "
+            "held - dt lost >= 0 fails with nothing held, so no reduction in dt "
+            "satisfies it"
         )
 
     def _advance(self, dt: float) -> None:
@@ -616,17 +661,6 @@ class PhaseFieldSolver:
                     variable.label, time.perf_counter() - started
                 )
 
-    def _cfl_limit(self) -> tuple[float, str]:
-        """The tightest step bound any transported variable reports, and whose.
-
-        Assembled from the velocities just solved, so it is the verdict on the
-        step just taken rather than a prediction about it.
-        """
-
-        cfl = self.parameters.cfl_positive_transport
-        bounds = [(v.cfl_limit(cfl), v.label) for v in self.built.transported]
-        return min(bounds, default=(float("inf"), "nothing transported"))
-
     def _check_nonnegative(self) -> None:
         """Stop the run if anything declared non-negative came out negative.
 
@@ -640,12 +674,14 @@ class PhaseFieldSolver:
         For an entrywise variable this is meant to be unreachable: its step bound
         is evaluated after the solve on the flux its row actually applies, and so
         is sufficient outright
-        (:meth:`~ovpsolver.phase_field_system.transport.Transported.cfl_limit`).
-        A tensor has no such bound, its positivity being its spectrum, which no
-        bound on the transport of each entry controls; for the strain moment this
-        is the check. A quantity defined as a difference of transported ones,
-        such as a polymerizing phase's gel, has no row of its own and is not
-        checked here.
+        (:meth:`~ovpsolver.phase_field_system.transport.Transported.step_bounds`).
+        A tensor's positivity is its spectrum, which no bound on the transport of
+        each entry controls; a Lie-transported one is bounded through the
+        congruence instead
+        (:meth:`~ovpsolver.phase_field_system.transport.LieTransported.step_bound_forms`),
+        and is checked here by its eigenvalues. A quantity defined as a
+        difference of transported ones, such as a polymerizing phase's gel, has
+        no row of its own and is not checked here.
 
         Only the lower bound: a phase slightly over one is out of range but
         harmless to evaluate, and saturation is the constraint's to hold. Not a

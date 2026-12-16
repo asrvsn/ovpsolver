@@ -45,8 +45,10 @@ solver:
     warm_start_dt: 1.0e-4
     # Number of total timesteps to take.
     n_steps: 100
-    # CFL-like coefficient in (0, 1) with which positivity is enforced (within 10% or 1, whichever is smaller) for those fields that demand it (phase-fields, other positivity-restricted states) during their upwinded transport. @src/ovpsolver/solver/solver.py (PhaseFieldSolver.cfl_allowance), @src/ovpsolver/phase_field_system/transport/transported.py (Transported.cfl_limit)
+    # CFL-like coefficient in (0, 1) with which positivity is enforced (within 10% or 1, whichever is smaller) for those fields that demand it (phase-fields, other positivity-restricted states) during their upwinded transport. @src/ovpsolver/solver/solver.py (PhaseFieldSolver.cfl_allowance), @src/ovpsolver/phase_field_system/transport/transported.py (Transported.step_bounds)
     cfl_positive_transport: 0.7
+    # Strain-rate CFL constant in (0, 1) bounding compressive gel velocity gradients via dt * lambda_min(D) >= -cfl_strain_rate (and entering the viscoelastic Rayleighian convexity condition). @src/ovpsolver/phase_field_system/transport/transported.py (LieTransported.step_bounds)
+    cfl_strain_rate: 0.7
     # After velocities are solved, the CFL-limited timestep is available. If we took a step larger than this (which can possibly but not necessarily lead to negative values during transport of positivity-restricted fields), retry the step with this fraction of the CFL-prescribed limit.
     retry_cfl_timestep_fraction: 0.8
     # If the Newton solve diverges for some reason, retry the step with this fraction of the attempt.

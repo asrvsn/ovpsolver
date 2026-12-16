@@ -30,7 +30,7 @@ The driver ([solver/solver.py](../solver/solver.py)) takes each sub-step as a Li
 2. `snapshot()` sets `prev ← next`, and each lagged velocity to its last solved value.
 3. **The rate solve** is Newton on `rate_residual()`: the stationarity of $\mathcal R$ in every `StaticElement`, plus the rows of the live states (`aux_residual`, and the transport of every `ENERGY_LIVE` variable).
 4. **The transport step** advances every `ENERGY_LAGGING` variable by its own `Transported.solve()`, cell by cell. Keeping these variables out of the rate solve spares it their unknowns, and the step itself is exact with no solver at all: one diagonal update per variable.
-5. **The verdict.** Every transported variable reports `cfl_limit()` from the velocities just solved. A step longer than that bound allows, or a failed solve, is rolled back (`checkpoint`/`restore`) and retried shorter. An accepted step then has every `positive` variable's `floor_value()` checked against `positivity_floor_throw`, and a violation stops the run.
+5. **The verdict.** Every transported variable reports its `step_bounds()` from the velocities just solved. A step longer than any of them allows, or a failed solve, is rolled back (`checkpoint`/`restore`) and retried shorter. An accepted step then has every `positive` variable's `floor_value()` checked against `positivity_floor_throw`, and a violation stops the run.
 
 ## 2. Guarantees
 
@@ -46,7 +46,7 @@ What a concrete mixture inherits without writing anything, what it is refused fo
 - **Cross terms reach their rows.** $\mathcal R$ is differentiated once against every rate unknown (`stationarity`), and the energy handles from `ElementOwner.variable` are memoized. So a term one object writes in another's variables lands in that object's rows without naming them.
 - **Flux conditions on every velocity.** Each `VelocityElement` brings its own multipliers, and `PhaseField` writes three terms for every velocity: the normal-flux pin on $\Sigma$, the membrane crossing dissipation at the inclusion surfaces, and the inclusion drag. A concrete phase cannot forget one.
 - **Wetting as a natural condition.** `aux_residual` defines the potential as $-\kappa \Delta\phi + C/\chi_\varepsilon$, whose natural boundary condition at the diffuse surfaces is the contact angle. Nothing is penalized.
-- **Positivity.** Every transported state is DG0 under an upwind flux. `cfl_limit` bounds the step from the flux the row actually applied, and the driver retries any step that exceeded it.
+- **Positivity.** Every transported state is DG0 under an upwind flux. `step_bounds` bounds the step from the flux the row actually applied, and the driver retries any step that exceeded it.
 - **Weak constraints only.** No unknown carries a Dirichlet condition; every constraint is a declared multiplier or relaxation.
 - **Rollback, resume, saving.** Checkpoints, time-level rotation and restart points cover every declared element. A mixture is resumable by having declared its state, and every bulk element is saveable as its own dofs.
 
@@ -200,18 +200,19 @@ Its potential is always the derivative of the mixture's declared energy (`potent
 
 ### The step bound and verdict
 
-- **`cfl_limit(cfl)`** is the largest step over which the row stays non-negative.
-  - It is assembled after the solve, from the flux the row applied: content over outflow, per cell and per component, with draining sources counted as outflow.
-  - It is `inf` for anything without entrywise positivity.
+- **`step_bounds()`** lists every condition the variable puts on the step, as `StepBound`s, each `held - dt lost >= 0` at every sample point (`step_bound`). The driver takes the minimum and logs which bound limited a step.
+  - Here, the transport bound: `step_bound_forms()`, content over outflow from the flux the row applied, per cell and per component, with draining sources counted as outflow, proposed at `cfl_positive_transport` of its ceiling.
+  - Nothing for anything without entrywise positivity.
+  - A bound with no safety factor is `strict`: the driver's acceptance slack never takes a step past it.
 - **`floor_value()`** is the minimum as positivity means it: per entry for a scalar or vector, and per eigenvalue for a square tensor.
 
 ### `LieTransported`
 
-A tensor stretched by a deforming network, $\partial_t M + \nabla\cdot(Mv) = \nabla v\ M + M \nabla v^{T}$.
+A symmetric tensor that its velocity stretches as well as carries, by congruence with the step's deformation gradient $G = I + \Delta t\ \nabla v$: $M_{k+1}\,dX_{k+1} = G M_k G^{T}\,dX_k$, the upper-convected transport $\partial_t M + \nabla\cdot(vM) = \nabla v\ M + M \nabla v^{T}$.
 
-- The conservation part stays a flux. `transport_residual` adds the stretching as the congruence $G M G^{T}$, $G = I + dt\ \nabla v$, which keeps a semidefinite moment semidefinite at any step.
-- `cfl_limit` bounds growth rather than positivity.
-- The phase that owns the moment declares the matching stress power.
+- `solve` first fills `GMGt_avg` $= \langle G M_k G^{T}\rangle_K$, then advects it upwind via `transport_residual`: $M_{k+1} = \mathrm{GMGt\_avg} - \Delta t\ \nabla\cdot(v\,\mathrm{GMGt\_avg})$. That keeps $M_{k+1}$ positive semidefinite under the kinematic outflow bound while preserving $\int M_{k+1} = \int G M_k G^{T}$.
+- `step_bounds` adds two strict conditions to the transport bound: the compressive strain rate $\mathrm{CFL}_{\nabla v} + \Delta t\,\lambda_{\min}(D) \ge 0$, and cell-integral convexity of the owner's rate problem, $\tilde M^\eta_K - \Delta t\,\tilde M^D_K \succeq 0$ over the cell's velocity-gradient space ($P_1(K)$ for a $P_2$ velocity) with $D = \vartheta(1-\mathrm{CFL}_{\nabla v})^{-2} - \chi\,\lambda_{\min}(M_k)$, decided by the largest eigenvalue of $R^{-1}\tilde M^D_K R^{-T}$ for the Cholesky factor $R$ of $\tilde M^\eta_K$.
+- The owner declares the energy increment $\int[\tfrac12 M_k:(G^{T}G - I) - \vartheta\ln\det G]$ and passes the shear modulus $\vartheta$ (`shear_modulus`) and the viscosity $\eta$, the coefficient of $\tfrac12|\nabla v|^2$ in its dissipation (`viscosity`), positive wherever the bound is read. $G$ is built from the velocity of the variable's one flux piece.
 
 ## 6. `Flux`
 

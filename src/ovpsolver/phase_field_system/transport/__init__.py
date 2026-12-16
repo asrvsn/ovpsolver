@@ -9,6 +9,7 @@ fraction this way, and so does the locking between two of them.
 from .flux import Flux
 from .transported import (
     LieTransported,
+    StepBound,
     Transported,
     injected,
     potential_of,
@@ -18,6 +19,7 @@ from .transported import (
 __all__ = [
     "Flux",
     "LieTransported",
+    "StepBound",
     "Transported",
     "injected",
     "potential_of",

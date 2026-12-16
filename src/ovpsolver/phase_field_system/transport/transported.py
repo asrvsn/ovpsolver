@@ -60,7 +60,7 @@ The outer boundary constraint makes the two agree wherever it is satisfied.
 
 Positivity is the part that cannot be declared. The facet rule preserves it only
 under a step bound, which depends on the solved velocities:
-:meth:`Transported.cfl_limit` is assembled *after* the rate solve and tells the
+:meth:`Transported.step_bounds` is assembled *after* the rate solve and tells the
 driver whether the step it just took was admissible.
 """
 
@@ -70,15 +70,16 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import basix.ufl
 import numpy as np
 import ufl
 from dolfinx import fem
 from ufl.algorithms import expand_derivatives
 
+from ...diffuse_domain.domain import quadrature_space
 from ...fem.elements import ElementDomain, Solve, StateElement
 from ...fem.elements.dg0 import (
     DISCONTINUOUS_LAGRANGE,
-    dg0_emptying_times,
     dg0_outflow,
     dg0_upwind_ibp,
     positive_part,
@@ -89,9 +90,10 @@ from ...fem.reduce import (
     global_max,
     global_min,
     owned_dofs,
+    owned_values_per_cell,
 )
 from ...fem.save.element import interpolation_expression
-from ...solver.utils import SolveDiverged
+from ...solver.utils import SolveDiverged, largest_nonnegative_steps
 from ..energy import require_facet_potential
 
 if TYPE_CHECKING:
@@ -102,6 +104,50 @@ if TYPE_CHECKING:
     from ...solver.parameters import SolverParameters
     from ..energy import EnergyDensity
     from .flux import Flux
+
+
+@dataclass(frozen=True)
+class StepBound:
+    """One condition a transported variable puts on the step, read after a rate solve.
+
+    Every condition of the scheme is ``held - dt lost >= 0`` at every sample
+    point, with both sides numbers once the rates are solved
+    (:meth:`Transported.step_bound`), so each admits one largest step.
+
+    ``ceiling`` is that step, past which the guarantee the condition stands for
+    -- positivity, an invertible step deformation, a convex rate problem -- is
+    lost. ``safety`` is the fraction of it to propose, :attr:`limit`. A
+    condition with no safety factor is :attr:`strict`, and whatever the driver
+    does to absorb a bound moving between steps stays below its ceiling all the
+    same.
+
+    ``variable`` and ``criterion`` say whose condition it is and which, for the
+    log.
+    """
+
+    ceiling: float
+    variable: str
+    criterion: str
+    safety: float = 1.0
+
+    @property
+    def limit(self) -> float:
+        """The step to propose."""
+
+        return self.safety * self.ceiling
+
+    @property
+    def label(self) -> str:
+        """``variable:criterion``, one token so the log stays ``key=value``."""
+
+        return f"{self.variable}:{self.criterion}"
+
+    @property
+    def strict(self) -> bool:
+        """Read off the declaration rather than the numbers, which cannot tell
+        at a ceiling of zero or infinity."""
+
+        return self.safety >= 1.0
 
 
 def injected(pieces: Iterable["Flux"], *, boundary: bool = False) -> "Expr":
@@ -202,6 +248,10 @@ class Transported:
                 "rate solve; declare the element ENERGY_LAGGING or leave the "
                 "selector lagged"
             )
+        if self.positive:
+            # Validate positive tensor requirements (square, symmetry=True) at
+            # declaration time rather than after the first rate solve.
+            _ = self._is_square_tensor
 
     ## Everything the element and the owner already know
 
@@ -506,18 +556,71 @@ class Transported:
 
     ## Step bound
 
-    def cfl_limit(self, cfl: float) -> float:
-        """Largest step this variable's row stays non-negative over.
+    def step_bounds(self) -> list[StepBound]:
+        """Every condition this variable puts on the step just taken.
 
-        Assembled from the *solved* velocities, so it is a verdict on the step
-        just taken rather than a prediction: the driver compares it against the
-        step it used and retries smaller if it fell short. The velocity that
-        advects is an unknown of the very solve the step size bounds, so there
-        is no other order.
+        Assembled from the *solved* velocities, so each is a verdict on the step
+        just taken rather than a prediction: the driver compares the step it used
+        against all of them and retries smaller if any fell short. The velocity
+        that advects is an unknown of the very solve the step size bounds, so
+        there is no other order.
 
-        The upwind CFL condition, made fully sufficient. The row is explicit in
-        the density and implicit only in the velocity, so a cell's next value is
-        its content less what the facets take,
+        Here, the transport bound on :meth:`step_bound_forms`, proposed at
+        ``cfl_positive_transport`` of its ceiling; nothing for a variable with no
+        positivity to lose. A subclass with further conditions extends the list.
+        """
+
+        self._require_cell_constant()
+        forms = self._assembled.get("step_bound_forms")
+        if forms is None:
+            # Compiled once and kept: the bounds are evaluated at every attempt
+            # of every step, and recompiling per attempt would cost more than
+            # the solve they protect.
+            forms = tuple(fem.form(form) for form in self.step_bound_forms())
+            self._assembled["step_bound_forms"] = forms
+        if not forms:
+            return []
+        content, outflow = forms
+        owned = owned_dofs(content.function_spaces[0])
+        return [
+            self.step_bound(
+                "transport",
+                assemble_nodal_values(content)[:owned],
+                assemble_nodal_values(outflow)[:owned],
+                safety=self.solver_parameters.timestepping.cfl_positive_transport,
+            )
+        ]
+
+    def step_bound(
+        self,
+        criterion: str,
+        held: "np.ndarray | float",
+        lost: "np.ndarray | float",
+        *,
+        safety: float = 1.0,
+    ) -> StepBound:
+        """The condition ``held - dt lost >= 0`` at every sample of every rank.
+
+        The form every condition of the scheme takes, so the one place a
+        condition becomes a :class:`StepBound`. ``safety`` is the fraction of the
+        largest admissible step to propose; the default makes the condition
+        strict.
+        """
+
+        times = largest_nonnegative_steps(held, lost)
+        ceiling = global_min(
+            self.solver_parameters.dolfinx_mesh.comm, times.min(initial=np.inf)
+        )
+        return StepBound(ceiling, self.label, criterion, float(safety))
+
+    def step_bound_forms(self) -> tuple[ufl.Form, ...]:
+        """What each cell holds, and the rate at which it stands to lose it.
+
+        The two halves of the transport bound, against cell-constant test
+        functions of the variable's shape: the upwind CFL condition, made fully
+        sufficient. The row is explicit in the density and implicit only in the
+        velocity, so a cell's next value is its content less what the facets
+        take,
 
             rho^{k+1}_K = rho^k_K - (dt / int_K chi) sum_F Phi_F,
 
@@ -532,25 +635,46 @@ class Transported:
 
         A *negative* source drains a cell without any flux doing it, so its
         positive part joins the outflow; an influx needs no bound. Content and
-        outflow are assembled per component, so a vector variable -- the binned
-        generating function -- is bounded component by component, which is what
-        its positivity means. Out of reach are a quantity defined as a difference
-        of two rows and a tensor whose positivity is its spectrum; both are
-        checked after the fact instead (:meth:`floor_value`).
+        outflow are per component, so a vector variable -- the binned generating
+        function -- is bounded component by component, which is what its
+        positivity means. Out of reach are a quantity defined as a difference of
+        two rows and a tensor whose positivity is its spectrum; both are checked
+        after the fact instead (:meth:`floor_value`).
 
-        ``inf`` for anything with no entrywise positivity to lose.
+        Empty for anything with no entrywise positivity to lose.
         """
 
-        self._require_cell_constant()
         if not self.entrywise_positive:
-            return float("inf")
-        content, outflow = self._dg0_cfl_forms()
-        owned = owned_dofs(self._dg0_space())
-        held = assemble_nodal_values(content)[:owned]
-        lost = assemble_nodal_values(outflow)[:owned]
-        times = dg0_emptying_times(held, lost)
-        local = float(times.min()) if times.size else float("inf")
-        return cfl * global_min(self.solver_parameters.dolfinx_mesh.comm, local)
+            return ()
+        solver_parameters = self.solver_parameters
+        domain = self.domain
+        test = ufl.TestFunction(self._dg0_space())
+
+        content = (
+            ufl.inner(self._chi(domain.chi_eps) * self.prev_value, test)
+            * solver_parameters.get_mesh_dx()
+        )
+
+        # The flux the transport row applies, with the same lagged selector and
+        # live magnitude.
+        lost = dg0_outflow(
+            self.upwind(),
+            test,
+            ufl.FacetNormal(solver_parameters.dolfinx_mesh),
+            solver_parameters.get_mesh_dS(),
+        )
+
+        # Sources, where they drain rather than inject. The row carries these on
+        # dx and ds respectively instead of integrating a boundary flux, so this is
+        # where the bound has to meet them; an influx needs no bound, since adding
+        # to a cell cannot empty it.
+        for source, measure in (
+            (injected(self.flux), solver_parameters.get_mesh_dx()),
+            (injected(self.flux, boundary=True), solver_parameters.get_mesh_ds()),
+        ):
+            if not _is_zero(source):
+                lost += ufl.inner(positive_part(-source), test) * measure
+        return content, lost
 
     @property
     def positive(self) -> bool:
@@ -566,7 +690,9 @@ class Transported:
         directly. For a square tensor positivity is the semidefinite cone, which
         a bound on each entry's transport says nothing about: a rotation changes
         every entry of a PSD matrix and none of its spectrum. So a tensor is
-        checked as positive but imposes no step of its own.
+        checked as positive but imposes no step of its own here; a subclass whose
+        step makes some scalar of it sufficient bounds that in
+        :meth:`step_bound_forms`.
         """
 
         return self.positive and len(self.element.shape) < 2
@@ -579,19 +705,16 @@ class Transported:
         Entry by entry for a scalar or a vector, and eigenvalue by eigenvalue for
         a square tensor: a strain moment can hold a negative off-diagonal entry
         and still be positive semidefinite, and can hold none while having left
-        the cone. Like :meth:`cfl_limit`, a verdict on the state the step
+        the cone. Like :meth:`step_bounds`, a verdict on the state the step
         produced, which the driver decides whether to keep.
         """
 
-        values = self.element.function("next").x.array
-        owned = owned_dofs(self.element.function("next").function_space)
-        if not owned:
-            local = float("inf")
-        elif self._is_square_tensor:
-            local = float(np.min(self._eigenvalues(values, owned)))
-        else:
-            local = float(np.min(values[:owned]))
-        return global_min(self.solver_parameters.dolfinx_mesh.comm, local)
+        values = owned_values_per_cell(self.next_value)
+        if self._is_square_tensor:
+            values = np.linalg.eigvalsh(values)
+        return global_min(
+            self.solver_parameters.dolfinx_mesh.comm, values.min(initial=np.inf)
+        )
 
     ## Private helpers
 
@@ -616,6 +739,11 @@ class Transported:
 
     @property
     def _is_square_tensor(self) -> bool:
+        """Whether positivity means the semidefinite cone, which is a statement
+        about a symmetric tensor. So one has to be stored symmetric: each
+        off-diagonal pair is then one unknown and the step cannot split it, and
+        ``eigvalsh``, which reads one triangle, answers for the tensor itself."""
+
         shape = self.element.shape
         if len(shape) < 2:
             return False
@@ -625,46 +753,15 @@ class Transported:
                 f"non-negativity of anything but a scalar, a vector or a square "
                 f"tensor is not defined here"
             )
+        if not self.element.symmetry:
+            raise ValueError(
+                f"{self.name!r} is a positive square tensor stored without "
+                "symmetry; declare its element symmetry=True"
+            )
         return True
 
-    def _eigenvalues(self, values: np.ndarray, owned: int) -> np.ndarray:
-        """The spectrum in every cell, from the stored components.
-
-        Symmetrized first: the field is symmetric only by construction, a sum of
-        outer products carried by a velocity gradient, and nothing in the
-        discrete step enforces the symmetry the continuous equation has.
-        ``eigvalsh`` reads one triangle and would otherwise answer for a tensor
-        nobody computed. A batched two- or three-by-three decomposition over the
-        cells, cheap against a rate solve.
-        """
-
-        if self.element.symmetry:
-            # Symmetric storage keeps one triangle, so the stored numbers are
-            # not the matrix. Let dolfinx write it out rather than guessing at
-            # the packing order, which is basix's business and not ours.
-            dense = self._dense_tensor(self.element.function("next"))
-            values = dense.x.array
-            owned = owned_dofs(dense.function_space)
-        shape = self.element.shape
-        matrices = np.asarray(values[:owned], dtype=float).reshape(-1, *shape)
-        return np.linalg.eigvalsh(0.5 * (matrices + np.swapaxes(matrices, -1, -2)))
-
-    def _dense_tensor(self, function: fem.Function) -> fem.Function:
-        """``function`` with its symmetry written out, into :meth:`_dg0_space`,
-        interpolated by an expression compiled once."""
-
-        cached = self._assembled.get("dense_tensor")
-        if cached is None:
-            space = self._dg0_space()
-            cached = (fem.Function(space), interpolation_expression(function, space))
-            self._assembled["dense_tensor"] = cached
-        dense, expression = cached
-        dense.interpolate(expression)
-        return dense
-
     def _dg0_space(self) -> fem.FunctionSpace:
-        """DG0 of this variable's shape, with no symmetry: where the step bound
-        is assembled, and where a symmetric tensor is written out in full."""
+        """DG0 of this variable's shape: where the step bound is assembled."""
 
         space = self._assembled.get("dg0_space")
         if space is None:
@@ -675,169 +772,418 @@ class Transported:
             self._assembled["dg0_space"] = space
         return space
 
-    def _dg0_cfl_forms(self) -> tuple[fem.Form, fem.Form]:
-        """What each cell holds, and the rate at which it stands to lose it.
-
-        The two halves of :meth:`cfl_limit`, compiled once and kept: the bound is
-        evaluated at every attempt of every step, and recompiling a form per
-        attempt would cost more than the solve it is protecting.
-        """
-
-        forms = self._assembled.get("cfl_forms")
-        if forms is not None:
-            return forms
-
-        solver_parameters = self.solver_parameters
-        domain = self.domain
-        mesh = solver_parameters.dolfinx_mesh
-        normal = ufl.FacetNormal(mesh)
-        test = ufl.TestFunction(self._dg0_space())
-
-        content = (
-            ufl.inner(self._chi(domain.chi_eps) * self.prev_value, test)
-            * solver_parameters.get_mesh_dx()
-        )
-
-        # The flux the transport row applies, with the same lagged selector and
-        # live magnitude.
-        lost = dg0_outflow(
-            self.upwind(),
-            test,
-            normal,
-            solver_parameters.get_mesh_dS(),
-        )
-
-        # Sources, where they drain rather than inject. The row carries these on
-        # dx and ds respectively instead of integrating a boundary flux, so this is
-        # where the bound has to meet them; an influx needs no bound, since adding
-        # to a cell cannot empty it.
-        for source, measure in (
-            (injected(self.flux), solver_parameters.get_mesh_dx()),
-            (injected(self.flux, boundary=True), solver_parameters.get_mesh_ds()),
-        ):
-            if not _is_zero(source):
-                lost += ufl.inner(positive_part(-source), test) * measure
-
-        forms = (fem.form(content), fem.form(lost))
-        self._assembled["cfl_forms"] = forms
-        return forms
-
     def _chi(self, weight: "Expr") -> "Expr | float":
         return weight if self.chi_weighted else 1.0
 
 
 @dataclass(frozen=True)
 class LieTransported(Transported):
-    """A tensor carried by a deforming network, which conservation alone misses.
+    """A symmetric tensor that its velocity stretches as well as carries.
 
-    A scalar riding a velocity satisfies ``d_t f + div(f v) = 0``, and its flux
-    list says everything. A gel's strain moment also stretches with the network,
+    Over one step the material moves by ``X_{k+1} = X_k + dt v(X_k)``, whose
+    deformation gradient is ``G = I + dt L`` with ``L = grad(v)``. What this
+    carries is a tensor that the motion maps by congruence,
 
-        d_t M + div(M v) = grad(v) M + M grad(v)^T
+        M_{k+1} dX_{k+1} = G M_k G^T dX_k,
 
-    whose right-hand side is neither a flux nor a source. So the conservation part
-    is still declared as flux, and only the stretching is added here.
+    the upper-convected transport of a symmetric tensor density, which in the
+    limit is ``d_t M + div(v M) = L M + M L^T``. ``F S F^T dX_0`` maps this way
+    for any reference tensor ``S``: the left Cauchy-Green tensor and any
+    multiple of it, but also a population average of such and sums of them. A
+    covariant tensor maps by ``G^{-T} M G^{-1}`` and is not this.
 
-    The moment is ``ENERGY_LAGGING``: the energy it stores reaches the velocity
-    rows as a semi-implicit stress power, declared by the phase that owns it.
-    Keeping the two consistent is that phase's job, including the ``dt^2`` term
-    below.
+    The step is the congruence, cell-averaged, then advected upwind:
+
+        GMGt_avg = <G M_k G^T>_K,   M_{k+1} = GMGt_avg - dt div(v GMGt_avg).
+
+    The congruence is positive semidefinite for any ``G``, so its cell average
+    is too, and under the kinematic outflow bound each cell's next value is a
+    nonnegative combination of its own and its upwind neighbours' averages
+    (:meth:`step_bound_forms`). The facet fluxes telescope, so
+    ``int M_{k+1} = int G M_k G^T``: the increment of ``(1/2) int tr M`` that the
+    owner's energy declares.
+
+    That energy is the owner's to declare, as ``ENERGY_LAGGING`` requires. What
+    this adds are the conditions under which the step's deformation is
+    invertible and the owner's rate problem stays convex
+    (:meth:`step_bounds`), for which it needs two numbers from the owner and no
+    more: :attr:`shear_modulus` and :attr:`viscosity`.
     """
 
-    velocity: "Expr | None" = None
+    #: ``theta``: the weight of ``-ln det G`` in the energy increment the owner
+    #: declares, ``int [(1/2) M_k : (G^T G - I) - theta ln det G]``, whose first
+    #: variation at rest is the stress ``M_k - theta I``. For a network of
+    #: Gaussian chains, the shear modulus. ``None`` for an increment without the
+    #: logarithm, which is convex in the velocity at any step.
+    shear_modulus: "Expr | None" = None
+    #: ``eta``: at every point of the bulk rule, a positive lower bound on the
+    #: coefficient of ``(1/2) |grad v|^2`` in the owner's dissipation of
+    #: :attr:`velocity`. Required with :attr:`shear_modulus`: the bound on the
+    #: logarithm's curvature leaves the increment ``theta ((1 - c)^-2 - 1)``
+    #: short at rest, and nothing else makes it up.
+    viscosity: "Expr | None" = None
 
     ## Overrides
 
-    def transport_residual(self) -> ufl.Form:
-        """The conservation row, plus the stretching no flux expresses.
-
-        Forward Euler on the stretching does not preserve positive
-        semidefiniteness: over random PSD moments and velocity gradients it
-        leaves the cone most of the time. The congruence
-
-            m_{k+1} = G m G^T,   G = I + dt L,   L = grad(v)
-
-        does, for *any* ``G``, since
-        ``x^T G m G^T x = (G^T x)^T m (G^T x) >= 0``, so the bound is
-        unconditional rather than a restriction on the step. The conservation
-        row already carries ``m_k``, so what belongs here is the increment,
-        written as its expansion
-
-            G m G^T - m = dt(L m + m L^T) + dt^2 L m L^T.
-
-        Expanded rather than formed as the product less ``m``, which differences
-        two quantities agreeing to ``O(dt)`` and cancels the leading digits: at
-        ``dt = 1e-9`` the difference holds seven digits of the increment where
-        the expansion holds sixteen.
-
-        The ``dt^2`` term is taken only where the variable declares itself
-        positive; a sign-indefinite moment has no cone to leave and keeps the
-        plain Euler stretching. It is the ``dt^2`` viscosity the stress power
-        carries, and the two change together or the energy the step releases
-        stops matching the transport that released it.
-
-        Quadratic in the live velocity, which is admissible because the row is
-        lagging and so solved once the rates are known.
-        """
-
-        dx = self.solver_parameters.get_mesh_dx()
-        dt = self.solver_parameters.dt_live
-        moment = self.prev_value
-        gradient = ufl.grad(self.velocity)
-        stretched = dt * (
-            ufl.dot(gradient, moment) + ufl.dot(moment, gradient.T)
-        )
-        if self.positive:
-            stretched += dt * dt * ufl.dot(
-                gradient, ufl.dot(moment, gradient.T)
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        shape = self.element.shape
+        if len(shape) != 2 or shape[0] != shape[1] or not self.element.symmetry:
+            raise ValueError(
+                f"{self.name!r} is LieTransported and must be a symmetric "
+                f"square tensor (got shape={shape}, symmetry={self.element.symmetry}); "
+                "declare its element symmetry=True"
             )
-        return (
-            super().transport_residual()
-            - ufl.inner(stretched, self.test) * dx
-        )
+        if len(self.flux) != 1:
+            raise ValueError(
+                f"{self.name!r} is LieTransported and carried by "
+                f"{len(self.flux)} flux pieces; G is the deformation of the one "
+                "motion that carries it, so declare exactly one"
+            )
+        if self.shear_modulus is not None and self.viscosity is None:
+            raise ValueError(
+                f"{self.name!r} declares a shear modulus and no viscosity, under "
+                "which no step keeps its owner's rate problem convex"
+            )
+        if not self.upwind_live:
+            raise ValueError(
+                f"{self.name!r} is LieTransported, whose step stays in the "
+                "semidefinite cone under the kinematic outflow bound only if every "
+                "outflow facet carries its own cell's GMGt_avg; declare "
+                "upwind_live=True"
+            )
+        if not (
+            _is_zero(injected(self.flux))
+            and _is_zero(injected(self.flux, boundary=True))
+        ):
+            raise ValueError(
+                f"{self.name!r} is LieTransported and declares an injection; what "
+                "is injected has no deformation for G to act on, so give it to "
+                "the irreversible step instead"
+            )
 
-    def cfl_limit(self, cfl: float) -> float:
-        """The step over which the explicit stretching cannot run away.
+    def upwind(self, *, boundary: bool = False) -> list[tuple["Expr", "Expr", "Expr"]]:
+        """The one piece, carrying :attr:`GMGt_avg` on the live selector.
 
-        The moment's entries take either sign, so the entrywise outflow bound
-        says nothing about it, and where it is declared positive the congruence
-        of :meth:`transport_residual` keeps it semidefinite at any step. What
-        remains is growth: the stretching is explicit in the lagged moment and
-        amplifies it by ``1 + 2 dt |grad v|`` per step, and holding that below
-        the DG0 factor keeps the growth per step comparable to what an advected
-        density is allowed.
+        The cell average rather than ``M_k``, which the step has already
+        stretched, and rather than ``G M_k G^T`` itself: ``G`` of a degree-2
+        velocity varies across a cell, so a facet value can exceed the cell's own
+        and the outflow take more than the cell holds well inside the kinematic
+        bound. So the piece's declared density is not read.
         """
 
-        stretch = self._max_velocity_gradient()
-        if stretch <= 0.0:
-            return float("inf")
-        return cfl / (2.0 * stretch)
+        weight = 1.0 if boundary else self._chi(self.domain.chi_eps_analytic_ufl())
+        return [(self.velocity, self.velocity, weight * self.GMGt_avg)]
+
+    def transport_residual(self) -> ufl.Form:
+        """``M_{k+1} - GMGt_avg + dt div_upwind(v GMGt_avg) = 0``.
+
+        The base row with :attr:`GMGt_avg` in place of ``M_k``, in the
+        accumulation and, through :meth:`upwind`, on the facets. The divergence
+        is of the velocity against the facet normal, each component of the
+        tensor carried as a scalar and tested against its own.
+        """
+
+        solver_parameters = self.solver_parameters
+        self._require_cell_constant()
+        accumulation = ufl.inner(
+            self._chi(self.domain.chi_eps) * (self.next_value - self.GMGt_avg),
+            self.test,
+        )
+        return accumulation * solver_parameters.get_mesh_dx() + (
+            solver_parameters.dt_live
+            * dg0_upwind_ibp(solver_parameters, self.test, self.upwind())
+        )
+
+    def solve(self) -> None:
+        """Fill :attr:`GMGt_avg` from the rates just solved, then take the step.
+
+        ``<G M_k G^T>_K`` is assembled whole and divided by the accumulation's
+        own diagonal mass -- the ``chi``-weighted average for a ``chi``-weighted
+        variable -- so that the row's ``int M_{k+1}`` is ``int G M_k G^T``
+        exactly. Exact for a ``P2`` velocity: the integrand is of degree two,
+        below the bulk rule's three. Materialized because UFL has no cell
+        average, and the facets need the average's value, which only a
+        cell-constant function has.
+
+        Whole rather than as ``M_k`` plus an expanded increment: nothing
+        subtracts ``M_k`` from the average again, so there is no cancellation
+        to avoid, and adding ``M_k`` back would round to the same digits.
+
+        Nothing is checked here. A vanishing accumulation or a non-finite
+        integral leaves a non-finite value, which the step refuses.
+        """
+
+        # int_K chi G M_k G^T, one number per cell and component.
+        integral = self._assembled.get("GMGt_integral")
+        if integral is None:
+            gradient = ufl.grad(self.velocity)
+            G = (
+                ufl.Identity(gradient.ufl_shape[0])
+                + self.solver_parameters.dt_live * gradient
+            )
+            integral = fem.form(
+                ufl.inner(
+                    self._chi(self.domain.chi_eps)
+                    * ufl.dot(G, ufl.dot(self.prev_value, G.T)),
+                    self.test,
+                )
+                * self.solver_parameters.get_mesh_dx()
+            )
+            self._assembled["GMGt_integral"] = integral
+        _, mass, _ = self.transport_forms()
+        average = self.GMGt_avg
+        owned = owned_dofs(average.function_space)
+        average.x.array[:owned] = (
+            assemble_nodal_values(integral)[:owned]
+            / assemble_nodal_values(mass)[:owned]
+        )
+        average.x.scatter_forward()
+        super().solve()
+
+    def step_bounds(self) -> list[StepBound]:
+        """The transport bound, and the two conditions on ``G``.
+
+        Both conditions on ``G`` are read at the points of the bulk rule, which
+        are the only places the scheme evaluates ``G``: in the congruence and in
+        whatever the owner's energy increment integrates.
+
+        * ``transport``: :meth:`step_bound_forms`, keeping the step in the cone,
+          proposed at ``cfl_positive_transport`` of its ceiling.
+        * ``strain_rate``: ``c + dt lambda_min(D) >= 0``, with
+          ``c = cfl_strain_rate`` and ``D`` the symmetric part of ``L``. For every
+          unit ``x``, ``|G x| >= x . G x = 1 + dt x . D x >= 1 - c``, so ``G`` is
+          invertible with ``lambda_min(G^T G) >= (1 - c)^2``. Strict, because
+          ``c`` is already the margin and the convexity condition assumes this
+          very bound.
+        * ``convexity``: the owner's rate problem convex in :attr:`velocity`. In
+          a direction ``H = grad(delta v)``, the second variation of the
+          increment over ``dt`` plus ``(1/2) eta |grad v|^2`` is, at a point,
+          ``dt [M_k : H^T H + theta tr((G^{-1} H)^2)] + eta |H|^2`` (``M_k``
+          weighted by ``chi_eps`` when :attr:`chi_weighted`), at least
+          ``(eta - dt D) |H|^2`` with the deficit
+          ``D = theta (1 - c)^(-2) - lambda_min(M_k)``. Asked of every point,
+          that is as tight as ``eta`` is small at its least point; asked of each
+          cell's quadrature sum it is not. Every entry of ``H`` is one function
+          ``h`` of the velocity's gradient space, so the cell's sum is
+          non-negative for every ``H`` exactly when
+          ``sum_q w_q (eta_q - dt D_q) h(x_q)^2 >= 0`` for every such ``h``: when
+          ``A - dt B`` is positive semidefinite, ``A`` and ``B`` the Gram
+          matrices of ``eta`` and ``D`` over that space
+          (:meth:`gradient_gram_basis`). ``eta`` is positive at every point, so
+          ``A = R R^T`` with ``R`` its Cholesky factor, and the condition is
+          ``I - dt R^-1 B R^-T >= 0``: one held against the largest eigenvalue
+          lost. Strict, and reads only lagged data.
+
+        Together they make the rate problem convex on the velocities satisfying
+        the strain-rate condition. That set is convex and holds both zero and the
+        solved velocity, so the solved step's Rayleighian is at most the
+        no-motion one.
+        """
+
+        c = float(self.solver_parameters.timestepping.cfl_strain_rate)
+        bounds = [
+            *super().step_bounds(),
+            # c + dt lambda_min(D) >= 0, as held - dt lost >= 0.
+            # Evaluated inline so the (cells, n_q, d, d) strain-rate array is
+            # freed before the Gram matrices below are allocated.
+            self.step_bound(
+                "strain_rate",
+                c,
+                -np.linalg.eigvalsh(
+                    self._at_quadrature_points(ufl.sym(ufl.grad(self.velocity)))
+                )[..., 0],
+            ),
+        ]
+        if self.shear_modulus is None:
+            return bounds
+        viscosity = self._at_quadrature_points(self.viscosity)
+        comm = self.solver_parameters.dolfinx_mesh.comm
+        if not global_all(comm, viscosity.min(initial=np.inf) > 0.0):
+            raise ValueError(
+                f"the viscosity {self.label!r} declares is not positive at every "
+                "point of the bulk rule, so no step keeps its owner's rate "
+                "problem convex"
+            )
+        smallest = np.linalg.eigvalsh(owned_values_per_cell(self.prev_value))[..., 0]
+        if self.chi_weighted:
+            smallest = smallest * self._at_quadrature_points(self.domain.chi_eps)
+        deficit = (
+            self._at_quadrature_points(self.shear_modulus) / (1.0 - c) ** 2
+            - smallest
+        )
+        basis = self.gradient_gram_basis()
+        factor = np.linalg.cholesky(np.tensordot(viscosity, basis, axes=1))
+        whitened = np.linalg.solve(
+            factor,
+            np.swapaxes(
+                np.linalg.solve(factor, np.tensordot(deficit, basis, axes=1)), -1, -2
+            ),
+        )
+        return [
+            *bounds,
+            self.step_bound("convexity", 1.0, np.linalg.eigvalsh(whitened)[:, -1]),
+        ]
+
+    def step_bound_forms(self) -> tuple[ufl.Form, ...]:
+        """The transport bound on :attr:`GMGt_avg`, read through its trace.
+
+        The row makes a cell's next value its own ``GMGt_avg_K`` times one less
+        its outflow fraction, plus its upwind neighbours' averages times their
+        inflow fractions. Every term is positive semidefinite once the outflow
+        fraction is at most one: the kinematic bound
+        ``int_K chi / sum_F int_F chi (v.n)^+``, wherever ``GMGt_avg_K != 0``.
+        The base bound with both halves weighted by ``tr(GMGt_avg)`` is exactly
+        that. The selector is live, so every outflow facet carries the cell's own
+        trace and it cancels; and a semidefinite tensor vanishes exactly when its
+        trace does, so an empty cell sets no bound.
+        """
+
+        if not self.positive:
+            return ()
+        solver_parameters = self.solver_parameters
+        mesh = solver_parameters.dolfinx_mesh
+        test = ufl.TestFunction(fem.functionspace(mesh, (DISCONTINUOUS_LAGRANGE, 0)))
+        dx = solver_parameters.get_mesh_dx()
+        content = self._chi(self.domain.chi_eps) * ufl.tr(self.GMGt_avg) * test * dx
+        lost = dg0_outflow(
+            [(selector, carrier, ufl.tr(rho)) for selector, carrier, rho in self.upwind()],
+            test,
+            ufl.FacetNormal(mesh),
+            solver_parameters.get_mesh_dS(),
+        )
+        return content, lost
+
+    ## Public
+
+    @property
+    def velocity(self) -> "Expr":
+        """The velocity whose gradient builds ``G``: the live velocity of the one
+        flux piece, since the motion that stretches the tensor is the motion
+        that carries it."""
+
+        (piece,) = self.flux
+        return piece.live_velocity
+
+    @property
+    def GMGt_avg(self) -> fem.Function:
+        """``<G M_k G^T>_K``, the cell average the step advects, in this
+        variable's own space.
+
+        Created on first use, which is when the row and the bound are built:
+        they hold this function, and read its values whenever they are
+        assembled. Those values depend on the velocity just solved, so
+        :meth:`solve` fills them after every rate solve; filled here, they would
+        be filled once, when the forms are built, from rates not yet solved.
+        """
+
+        function = self._assembled.get("GMGt_avg")
+        if function is None:
+            function = fem.Function(
+                self.element.function("prev").function_space,
+                name=f"{self.label}_GMGt_avg",
+            )
+            self._assembled["GMGt_avg"] = function
+        return function
+
+    def gradient_gram_basis(self) -> np.ndarray:
+        """``U_qa U_qb``, with ``U`` orthonormal and spanning the values
+        ``sqrt(w_q) h(x_q)`` that an entry ``h`` of ``grad(delta v)`` takes at
+        the bulk rule's points ``x_q`` with weights ``w_q``.
+
+        Contracted with a field's values at the points, it gives the field's
+        Gram matrix ``U^T diag(f) U``: the form ``sum_q w_q f_q h(x_q)^2`` over
+        the velocity's gradient space, in a basis in which ``f = 1`` is the
+        identity. The basis is orthonormal under the rule itself, so this holds
+        whatever the rule integrates exactly.
+
+        The space is spanned by every partial derivative of every basis
+        function of the velocity's element on the reference cell, so nothing is
+        assumed of the cell or the degree: ``P_{p-1}`` for ``P_p`` on a simplex,
+        and whatever the element's derivatives span on any other cell. On an
+        affine cell the physical gradient spans the same space and the Jacobian
+        scales both sums alike, so one basis serves every cell. On any other
+        cell neither holds.
+
+        So it refuses a mesh whose cells are not affine images of the reference
+        cell: anything but a simplex, or a simplex with a curved coordinate
+        map. And it refuses a rule with a non-positive weight, under which no
+        pointwise bound survives the sum.
+        """
+
+        cached = self._assembled.get("gradient_gram_basis")
+        if cached is not None:
+            return cached
+        mesh = self.solver_parameters.dolfinx_mesh
+        if mesh.basix_cell() not in _SIMPLICES or any(
+            cmap.degree != 1 for cmap in mesh.geometry.cmaps
+        ):
+            raise ValueError(
+                f"the cells of this mesh ({mesh.basix_cell().name}, coordinate "
+                f"degree {max(cmap.degree for cmap in mesh.geometry.cmaps)}) are "
+                "not affine, so no one Gram basis bounds the convexity of "
+                f"{self.label!r}'s rate problem on all of them; use straight-sided "
+                "simplices"
+            )
+        degree = self.solver_parameters.indicator_quadrature_degree
+        # The rule quadrature_space places its points by, which is what
+        # _at_quadrature_points returns values at.
+        points, weights = basix.ufl.quadrature_element(
+            mesh.basix_cell(), degree=degree
+        ).custom_quadrature()
+        if weights.min() <= 0.0:
+            raise ValueError(
+                f"the bulk quadrature rule of degree {degree} on "
+                f"{mesh.basix_cell().name} has a non-positive weight "
+                f"({weights.min():.4g}), so the convexity of {self.label!r}'s "
+                "rate problem cannot be bounded on it; use a positive-weight "
+                "indicator_quadrature_degree (e.g. 4 on tetrahedra)"
+            )
+        # (derivative, point, ...) -> one column per partial of a basis function.
+        partials = self.velocity.ufl_element().tabulate(1, points)[1:]
+        values = np.sqrt(weights)[:, None] * np.moveaxis(partials, 1, 0).reshape(
+            len(weights), -1
+        )
+        u, singular, _ = np.linalg.svd(values, full_matrices=False)
+        u = u[:, singular > singular[0] * max(values.shape) * np.finfo(float).eps]
+        cached = u[:, :, None] * u[:, None, :]
+        self._assembled["gradient_gram_basis"] = cached
+        return cached
 
     ## Private helpers
 
-    def _max_velocity_gradient(self) -> float:
-        """``max |grad v|`` over the cells, interpolated by an expression
-        compiled once."""
+    def _at_quadrature_points(self, expression: "Expr") -> np.ndarray:
+        """``expression`` at every point of the bulk rule, as
+        ``(cells, points, *shape)`` over the owned cells.
 
-        buffer = self._assembled.get("stretch_buffer")
-        if buffer is None:
-            space = fem.functionspace(
-                self.solver_parameters.dolfinx_mesh, (DISCONTINUOUS_LAGRANGE, 0)
-            )
-            gradient = ufl.grad(self.velocity)
-            buffer = (
-                fem.Function(space),
-                interpolation_expression(
-                    ufl.sqrt(ufl.inner(gradient, gradient)), space
-                ),
-            )
-            self._assembled["stretch_buffer"] = buffer
+        Compiled once per expression, keyed by the expression itself, which UFL
+        compares by structure, so a caller may rebuild it on every call. A
+        symbolic zero, which has nothing to compile, is zero.
+        """
 
-        function, expression = buffer
-        function.interpolate(expression)
-        values = function.x.array[: owned_dofs(function.function_space)]
-        local = float(np.abs(values).max()) if values.size else 0.0
-        return global_max(self.solver_parameters.dolfinx_mesh.comm, local)
+        key = ("quadrature_values", expression)
+        cached = self._assembled.get(key)
+        if cached is None:
+            space = quadrature_space(
+                self.solver_parameters.dolfinx_mesh,
+                self.solver_parameters.indicator_quadrature_degree,
+                ufl.as_ufl(expression).ufl_shape,
+            )
+            compiled = (
+                None
+                if _is_zero(expression)
+                else interpolation_expression(expression, space)
+            )
+            cached = (fem.Function(space), compiled)
+            self._assembled[key] = cached
+        function, compiled = cached
+        if compiled is not None:
+            function.interpolate(compiled)
+        return owned_values_per_cell(function)
+
+
+#: The cells a degree-one coordinate map takes onto their images affinely.
+_SIMPLICES = (basix.CellType.interval, basix.CellType.triangle, basix.CellType.tetrahedron)
 
 
 def transport_step(

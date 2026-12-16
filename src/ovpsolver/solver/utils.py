@@ -1,4 +1,5 @@
-"""PETSc diagnostics, and the failures a step can end in."""
+"""PETSc diagnostics, the failures a step can end in, and the step a condition
+admits."""
 
 from __future__ import annotations
 
@@ -36,6 +37,30 @@ class SolveDiverged(RuntimeError):
     def __init__(self, message: str, *, cause: str = "diverged") -> None:
         super().__init__(message)
         self.cause = cause
+
+
+def largest_nonnegative_steps(
+    held: "np.ndarray | float", lost: "np.ndarray | float"
+) -> np.ndarray:
+    """Per entry, the largest ``dt >= 0`` with ``held - dt lost >= 0``.
+
+    The form every step condition of the scheme takes, so this is where each one
+    is turned into a step: a cell's content against its outflow, the
+    strain-rate margin against the compressive rate, the dissipation's curvature
+    against the energy's negative curvature. The minimum over the entries is the
+    step the condition admits. The arguments broadcast, so a margin common to
+    every entry may be a number.
+
+    ``inf`` where nothing is lost, since such an entry sets no bound; and a
+    ``held`` already below zero counts as zero rather than as a negative step,
+    which would read as a bound already satisfied.
+    """
+
+    held, lost = np.broadcast_arrays(np.asarray(held, float), np.asarray(lost, float))
+    times = np.full(held.shape, np.inf)
+    active = lost > 0.0
+    times[active] = np.maximum(held[active], 0.0) / lost[active]
+    return times
 
 
 def check_converged(

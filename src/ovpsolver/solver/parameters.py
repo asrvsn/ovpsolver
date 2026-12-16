@@ -70,6 +70,13 @@ class TimesteppingParameters(Parameters):
         constant, ``CFL_u``, bounds transport in the gelation coordinate, a
         state space a polymerizing phase carries rather than anything the mesh
         has, so that phase declares it.
+    cfl_strain_rate : ``CFL_{grad v}``, strictly between zero and one, bounding
+        the compressive strain rate ``D = (1/2)(L + L^T)`` of a Lie-transported
+        network via ``dt lambda_min(D) >= -cfl_strain_rate``. That keeps the
+        incremental deformation ``G = I + dt L`` orientation-preserving with
+        ``lambda_min(G^T G) >= (1 - cfl_strain_rate)^2`` and supplies the a
+        priori lower bound on ``G^T G`` in the viscoelastic Rayleighian's
+        convexity condition.
     retry_cfl_timestep_fraction : how far a step rejected by its own transport
         bound is pulled back, as a fraction of that bound -- which already
         carries ``cfl_positive_transport``. The bound was assembled from the
@@ -120,6 +127,7 @@ class TimesteppingParameters(Parameters):
     cfl_positive_transport: float = Number(
         0.7, minimum=0.0, maximum=1.0, exclusive_minimum=True, coefficient=False
     )
+    cfl_strain_rate: float = Fraction(0.7, coefficient=False)
     retry_cfl_timestep_fraction: float = Fraction(0.8, coefficient=False)
     retry_diverged_timestep_fraction: float = Fraction(0.5, coefficient=False)
     max_retries: int = Index(12)

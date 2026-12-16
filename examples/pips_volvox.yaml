@@ -22,6 +22,7 @@ solver:
     warm_start_dt: 1.0e-4
     n_steps: 400
     cfl_positive_transport: 0.7
+    cfl_strain_rate: 0.7
     retry_cfl_timestep_fraction: 0.8
     retry_diverged_timestep_fraction: 0.5
     max_retries: 5

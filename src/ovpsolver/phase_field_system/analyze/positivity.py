@@ -3,7 +3,7 @@
 Not whether the phase went negative. It cannot: the phase is cell-constant, its
 transport row is bounded after the fact by the outflow it actually applied, and a
 step inside that bound keeps every cell non-negative outright
-(:meth:`~ovpsolver.phase_field_system.transport.Transported.cfl_limit`). A run that
+(:meth:`~ovpsolver.phase_field_system.transport.Transported.step_bounds`). A run that
 does go negative stops on the spot.
 
 What is left is a resolution question, and it is the one that sets the cost of a

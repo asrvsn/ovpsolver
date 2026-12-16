@@ -382,14 +382,21 @@ class PolymerizingPhaseField(
                 chi_weighted=False,
                 upwind_live=True,
             ),
-            # Positive in the semidefinite sense: checked on its eigenvalues,
-            # with no step bound of its own (Transported.entrywise_positive).
+            # Positive in the semidefinite sense, and stretched by the gel's step
+            # G = I + dt grad(v_g). Its energy increment is gel_stress_power,
+            # whose -vartheta ln det G is held convex by the gel's bulk viscosity
+            # (bulk_viscosity in dissipation, on the same measure).
             LieTransported(
                 self.element("gel_strain_moment"),
                 flux=[self.gel_flux_carrying(self.prev.gel_strain_moment)],
                 chi_weighted=False,
                 upwind_live=True,
-                velocity=self.rates.v_g,
+                shear_modulus=self.prev.gel_shear_modulus,
+                viscosity=(
+                    parameters.gel_bulk_viscous_screening_length**2
+                    / parameters.sol_diffusivity
+                )
+                * self.drag_measure(self.diffuse_domain.chi_eps, self.phi_gel()),
             ),
         ]
 
@@ -531,40 +538,43 @@ class PolymerizingPhaseField(
         return ufl.sqrt(ufl.inner(deviatoric, deviatoric))
 
     def gel_stress_power(self) -> ufl.Form:
-        """Elastic stress power.
+        """Elastic stress power ``Delta E^el / dt`` under ``X_{k+1} = X_k + dt v``.
 
-        The velocity-row counterpart of the stretching in
-        :class:`~ovpsolver.phase_field_system.transport.LieTransported`, and the
-        one thing in this field the declaration layer cannot derive.
-        Substituting the strain moment's discrete update into the increment gives
+        The velocity-row counterpart of the congruence-and-advect update in
+        :class:`~ovpsolver.phase_field_system.transport.LieTransported`, and
+        the one thing in this field the declaration layer cannot derive. Under
+        ``G = I + dt grad(v_g)`` the strain energy increment is
 
-            dE_el = dt T_k : grad(v) + (dt^2 / 2) m_k : grad(v)^T grad(v),
+            Delta E^el = int [ (1/2) m_k : (G^T G - I) - vartheta_k ln|G| ] dx,
 
-        whose second term is the ``dt^2`` term the transport row drops from
-        forward Euler to stay in the PSD cone: the two change together, or the
-        energy the step releases stops being what its transport released.
+        expanded in the first term as ``dt m_k : L + (dt^2 / 2) m_k : L^T L``
+        to avoid cancellation at small ``dt``, and divided by ``dt`` because
+        the Rayleighian is a rate functional. At ``v_g = 0``, ``G = I`` so the
+        power vanishes (preserving the no-motion property) and its first
+        variation reduces to ``T_k : grad(delta v_g)`` with
+        ``T_k = m_k - vartheta_k I``.
 
-        Both terms are in the lagged moment, which is why the strain moment need
-        not be live: the strain energy is linear in ``m``, so the update leaves
-        ``m_k`` as a coefficient and nothing at ``k+1`` -- no Bregman divergence,
-        and no convex split. The second term is ``m_k``'s quadratic form in the
-        velocity gradient, non-negative for a PSD moment, so the rate problem
-        stays convex.
-
-        Returned as the rate ``dE_el / dt``, since the Rayleighian is a rate
-        functional: hence no ``dt`` on the first term and one on the second.
+        Both coefficients are lagged, so neither elastic state becomes an
+        unknown of the rate solve. The ``-vartheta_k ln|G|`` term introduces a
+        negative curvature bounded by the Brinkman viscosity under the
+        strain-rate and convexity step bounds of
+        :class:`~ovpsolver.phase_field_system.transport.LieTransported`.
         """
 
         dx = self.solver_parameters.get_mesh_dx()
+        dt = self.solver_parameters.dt_live
         gradient = ufl.grad(self.rates.v_g)
+        dim = self.solver_parameters.dolfinx_mesh.geometry.dim
+        deformation = ufl.Identity(dim) + dt * gradient
         return (
-            ufl.inner(self.gel_stress(time_level="prev"), gradient) * dx
+            ufl.inner(self.prev.gel_strain_moment, gradient) * dx
             + 0.5
-            * self.solver_parameters.dt_live
+            * dt
             * ufl.inner(
                 self.prev.gel_strain_moment, ufl.dot(gradient.T, gradient)
             )
             * dx
+            - (self.prev.gel_shear_modulus / dt) * ufl.ln(ufl.det(deformation)) * dx
         )
 
     def energy_rate(self, terms: list[EnergyDensity]) -> ufl.Form:
@@ -708,7 +718,7 @@ class PolymerizingPhaseField(
         """Check the two conditions that keep ``phi_gel = phi - nu m_1`` non-negative.
 
         ``phi_gel`` is a difference of transported quantities, so no step bound
-        reaches it: :meth:`Transported.cfl_limit` bounds the declared rows, and a
+        reaches it: :meth:`Transported.step_bounds` bounds the declared rows, and a
         difference of two has none. What stands in is that each half of the step
         preserves the ordering for a reason of its own, and both are checked
         here, where the arrays are in hand.

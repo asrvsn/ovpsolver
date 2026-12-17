@@ -53,6 +53,7 @@ from dolfinx import fem
 from dolfinx.fem import petsc as fem_petsc
 from petsc4py import PETSc
 
+from ..fem import h1_facet_traces
 from ..fem.elements import ElementDomain, Solve, StaticElement
 from ..phase_field_system.transport import StepBound, transport_step
 from . import progress
@@ -399,6 +400,13 @@ class PhaseFieldSolver:
     def _build_rate_problem(self) -> fem_petsc.NonlinearProblem:
         """The Newton problem for the rates and the live states, as the spec solves it.
 
+        dolfinx assembles its Jacobian into a matrix without the entries the
+        facet integrals prove zero
+        (:class:`~ovpsolver.fem.h1_facet_traces.H1FacetTraceNonlinearProblem`):
+        every facet integral here reads the P2 velocity by its value on the
+        facet, so only the velocity dofs on the facet couple, where dolfinx's
+        own matrix couples those of both cells beside it.
+
         Under ``pc_type: fieldsplit`` it is split into the declared halves
         (:meth:`fieldsplit_index_sets`) and every ``fieldsplit_*`` option goes to
         them; anything else factors the linearization whole, and a
@@ -417,7 +425,7 @@ class PhaseFieldSolver:
             for key in list(options)
             if key.startswith("fieldsplit_")
         }
-        problem = fem_petsc.NonlinearProblem(
+        problem = h1_facet_traces.H1FacetTraceNonlinearProblem(
             ufl.extract_blocks(residual),
             [unknown.function for unknown in self.built.mechanical],
             kind="mpi",

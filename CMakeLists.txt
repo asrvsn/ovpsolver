@@ -22,6 +22,10 @@ find_package(Python 3.12
 
 find_package(nanobind CONFIG REQUIRED)
 find_package(OpenMP)
+# The facet-trace sparsity pattern is built from dolfinx's forms and patterns as
+# dolfinx defines them, so it links the library dolfinx's own Python module is
+# built on.
+find_package(DOLFINX REQUIRED CONFIG)
 
 nanobind_add_module(
   ovpsolver_ext
@@ -29,9 +33,15 @@ nanobind_add_module(
   NB_STATIC
   src/ovpsolver_ext.cpp
   src/burgers.cpp
+  src/h1_facet_traces.cpp
 )
 
-target_compile_features(ovpsolver_ext PRIVATE cxx_std_17)
+target_compile_features(ovpsolver_ext PRIVATE cxx_std_20)
+if(TARGET dolfinx::dolfinx)
+  target_link_libraries(ovpsolver_ext PRIVATE dolfinx::dolfinx)
+else()
+  target_link_libraries(ovpsolver_ext PRIVATE dolfinx)
+endif()
 
 if(OpenMP_CXX_FOUND)
   target_link_libraries(ovpsolver_ext PRIVATE OpenMP::OpenMP_CXX)

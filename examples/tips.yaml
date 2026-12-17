@@ -80,42 +80,47 @@ solver:
       # Everything here is a PETSc option, handed to PETSc verbatim under this solve's prefix (ovp_rate_). The fieldsplit_state_ and fieldsplit_static_ entries are PETSc's own namespacing for the two halves of a field split; only the half names are ours, taken from the element types.
       # Two ways to solve each Newton step's linear system; keep exactly one of the two blocks below uncommented.
       #
-      # Direct: one MUMPS factorization of the whole system. A lagged factorization is applied once, so lagging it is a chord step whether or not the Jacobian is lagged with it. If strong Newton convergence is observed after 1 iteration, we avoid recomputing the factorization on successive steps to hit the tolerance cheaply.
-      # ksp_type: preonly
-      # pc_type: lu
-      # pc_factor_mat_solver_type: mumps
-      # snes_lag_jacobian: 2
-      # snes_lag_preconditioner: 2
+      # Direct: one MUMPS LU of the whole system, and the default. Every facet term of this H1-P0 scheme (the upwind fluxes, and the pressure's pairing with the volumetric rate) reads the P2 velocity only by its value on the facet, so the velocity dofs off a facet have entries that are zero at every state, and the Jacobian is assembled without them (@src/ovpsolver/fem/h1_facet_traces.py). That cuts the whole system's factorization by more than half, and makes the direct solve the faster of the two by far: on pips_coarse at h = 0.02, 6.7 s a step against the split's 18 s, for 3.4 GB of factorization against 1.2 GB. Where memory binds, the split is the one that fits.
+      # GMRES around the factorization: on the matrix it factored it converges in one iteration, so its tolerance only guards an inexact factorization.
+      ksp_type: gmres
+      ksp_pc_side: right
+      ksp_rtol: 1.0e-8
+      ksp_max_it: 50
+      pc_type: lu
+      pc_factor_mat_solver_type: mumps
+      # The Jacobian and its factorization once per rate solve (any lag above snes_max_it): a chord Newton. Lagging only the factorization (snes_lag_jacobian: 1) would make Newton exact, for an assembly of the Jacobian and a few GMRES iterations more per Newton iteration.
+      snes_lag_jacobian: 100
+      snes_lag_preconditioner: 100
       #
       # Split: eliminate the live states ("state": phases, potentials, whatever the energy reads at k+1) exactly, and factor what is left -- velocities, pressure and multipliers ("static"), the Hessian of the Rayleighian in the rates -- as a symmetric-indefinite LDL^T, at a fraction of the direct solve's memory. @src/ovpsolver/solver/solver.py
       # The whole split is applied once per Newton step; all the iterating happens on the static half, below.
-      ksp_type: preonly
-      pc_type: fieldsplit
-      pc_fieldsplit_type: schur
+      # ksp_type: preonly
+      # pc_type: fieldsplit
+      # pc_fieldsplit_type: schur
       # Both halves are solved, so the states are eliminated exactly: the transport rows come out exact by back-substitution, whatever the static half's tolerance.
-      pc_fieldsplit_schur_fact_type: full
+      # pc_fieldsplit_schur_fact_type: full
       # The static half is preconditioned by its own block. What eliminating the states adds to it (the Cahn-Hilliard stiffness) is left to the Krylov iteration, whose count therefore grows with dt and with refinement.
-      pc_fieldsplit_schur_precondition: a11
+      # pc_fieldsplit_schur_precondition: a11
       # Triangular with diagonal blocks, so PETSc's own LU factors it without fill.
-      fieldsplit_state_ksp_type: preonly
-      fieldsplit_state_pc_type: lu
-      fieldsplit_state_pc_factor_mat_solver_type: petsc
+      # fieldsplit_state_ksp_type: preonly
+      # fieldsplit_state_pc_type: lu
+      # fieldsplit_state_pc_factor_mat_solver_type: petsc
       # GMRES on the static half; right preconditioning makes the residual it converges on the true one.
-      fieldsplit_static_ksp_type: gmres
-      fieldsplit_static_ksp_pc_side: right
-      fieldsplit_static_ksp_gmres_restart: 50
+      # fieldsplit_static_ksp_type: gmres
+      # fieldsplit_static_ksp_pc_side: right
+      # fieldsplit_static_ksp_gmres_restart: 50
       # How well each Newton step satisfies the static rows: the force balance and every constraint -- saturation (the pressure's row) and impermeability (the multipliers'). Loosening it trades constraint satisfaction for iterations, so it is not a speed knob.
-      fieldsplit_static_ksp_rtol: 1.0e-8
+      # fieldsplit_static_ksp_rtol: 1.0e-8
       # A stall guard, far above what a healthy solve takes (the log's its= per Newton step, krylov= per rate solve). PETSc on its own would accept a solve cut off here as inexact, loosening the rows above unannounced; the solver fails the Newton step instead, which is retried at a smaller dt and logged as cause=linear:DIVERGED_PC_FAILED[ovp_rate_fieldsplit_static_ ... after N].
-      fieldsplit_static_ksp_max_it: 500
+      # fieldsplit_static_ksp_max_it: 500
       # Symmetric indefinite, so MUMPS LDL^T, which reads the upper triangle.
-      fieldsplit_static_pc_type: cholesky
-      fieldsplit_static_pc_factor_mat_solver_type: mumps
+      # fieldsplit_static_pc_type: cholesky
+      # fieldsplit_static_pc_factor_mat_solver_type: mumps
       # # The factorization in single precision: half its memory, and only the preconditioner, so the answer would still be set by the tolerance above. Not the default: it costs more iterations, and the static solve can fail outright -- plausibly because this block's entries span some twelve decades (multiplier relaxations against penalties), beyond single precision's seven digits.
       # fieldsplit_static_pc_precision: single
-      # Neither factored block changes within a step, so factor once per step (any lag above snes_max_it) and keep the Jacobian current, which keeps Newton exact.
-      snes_lag_jacobian: 1
-      snes_lag_preconditioner: 100
+      # Neither factored block changes within a step, so factor once per step (any lag above snes_max_it). Under the outer preonly the split's blocks are not taken again from a newer Jacobian, so Newton is a chord whatever snes_lag_jacobian says.
+      # snes_lag_jacobian: 1
+      # snes_lag_preconditioner: 100
 
   # "Irreversible" step: Lie-split advancement of states in a manner not governed by OVP. E.g. chemical reactions, see ./pips.yaml.
   irreversible_step:

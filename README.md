@@ -309,35 +309,38 @@ solver:
     ...
     petsc_options:
       ...
-      # # Direct monolithic approach
-      # ksp_type: preonly
-      # pc_type: lu
-      # pc_factor_mat_solver_type: mumps
-      # snes_lag_jacobian: 2
-      # snes_lag_preconditioner: 2
-      # Fieldsplit approach
-      ksp_type: preonly
-      pc_type: fieldsplit
-      pc_fieldsplit_type: schur
-      pc_fieldsplit_schur_fact_type: full
-      pc_fieldsplit_schur_precondition: a11
-      fieldsplit_state_ksp_type: preonly
-      fieldsplit_state_pc_type: lu
-      fieldsplit_state_pc_factor_mat_solver_type: petsc
-      fieldsplit_static_ksp_type: gmres
-      fieldsplit_static_ksp_pc_side: right
-      fieldsplit_static_ksp_gmres_restart: 50
-      fieldsplit_static_ksp_rtol: 1.0e-8
-      fieldsplit_static_ksp_max_it: 500
-      fieldsplit_static_pc_type: cholesky
-      fieldsplit_static_pc_factor_mat_solver_type: mumps
-      snes_lag_jacobian: 1
+      # Direct monolithic approach
+      ksp_type: gmres
+      ksp_pc_side: right
+      ksp_rtol: 1.0e-8
+      ksp_max_it: 50
+      pc_type: lu
+      pc_factor_mat_solver_type: mumps
+      snes_lag_jacobian: 100
       snes_lag_preconditioner: 100
+      # # Fieldsplit approach
+      # ksp_type: preonly
+      # pc_type: fieldsplit
+      # pc_fieldsplit_type: schur
+      # pc_fieldsplit_schur_fact_type: full
+      # pc_fieldsplit_schur_precondition: a11
+      # fieldsplit_state_ksp_type: preonly
+      # fieldsplit_state_pc_type: lu
+      # fieldsplit_state_pc_factor_mat_solver_type: petsc
+      # fieldsplit_static_ksp_type: gmres
+      # fieldsplit_static_ksp_pc_side: right
+      # fieldsplit_static_ksp_gmres_restart: 50
+      # fieldsplit_static_ksp_rtol: 1.0e-8
+      # fieldsplit_static_ksp_max_it: 500
+      # fieldsplit_static_pc_type: cholesky
+      # fieldsplit_static_pc_factor_mat_solver_type: mumps
+      # snes_lag_jacobian: 1
+      # snes_lag_preconditioner: 100
 ```
 
-Jacobian lagging is used in the first case, as strong Newton convergence is typically observed in the direct solve. In the latter, we lag only the preconditioner as many inner iterations ($O(100)$ in general for these configurations) will be taken.
+In the first case the Jacobian and its factorization are computed once per rate solve, as strong Newton convergence is typically observed in the direct solve; GMRES around the factorization then converges in one iteration. In the latter, we lag only the preconditioner as many inner iterations ($O(100)$ in general for these configurations) will be taken.
 
-The second approach drastically reduces memory usage and is also competitive with the former in time. Further optimizations to reduce memory usage, e.g. nested field-splitting of individual velocities, are both welcome and forthcoming.
+The second approach drastically reduces memory usage. The first is the default, and the faster: the Jacobian is assembled without the entries that the scheme's facet terms prove zero -- they read the P2 velocity only by its value on the facet, so its dofs off the facet drop out (`src/ovpsolver/fem/h1_facet_traces.py`) -- which more than halves the direct factorization. On [pips_coarse.yaml](examples/pips_coarse.yaml) at h = 0.02 a step takes 6.7 s against the split's 18 s, for 3.4 GB of factorization against 1.2 GB. Further optimizations to reduce memory usage, e.g. nested field-splitting of individual velocities, are both welcome and forthcoming.
 
 #### Spec migrations
 

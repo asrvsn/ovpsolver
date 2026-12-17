@@ -660,9 +660,10 @@ def test_polymerizing_b_step_with_upgraded_gel_stress_and_lie_transport(tmp_path
     # Verify the static block remains symmetric with the logarithmic gel stress power.
     from ovpsolver.solver.utils import relative_asymmetry
 
-    pc = solver.rate_problem.solver.getKSP().getPC()
-    static_ksp = pc.getFieldSplitSubKSP()[-1]
-    _, static_mat = static_ksp.getOperators()
+    # Read off the Jacobian, so that it is checked whichever way the spec solves.
+    problem = solver.rate_problem
+    static = dict(solver.fieldsplit_index_sets(problem))["static"]
+    static_mat = problem.A.createSubMatrix(static, static)
     assert relative_asymmetry(static_mat) < 1.0e-12
 
     # Verify the gel strain moment is non-trivial, strictly PSD, and exposes all 3 bounds.

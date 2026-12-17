@@ -49,8 +49,9 @@ dependencies:
   # dropped libOSMesa after 25.0. A mac draws through Cocoa and leaves it unused.
   - mesalib=25.0.5
 
-  # Building the C++ extension. nanobind and OpenMP are all CMakeLists.txt looks
-  # for; vcpkg is honoured if VCPKG_ROOT happens to be set and is not needed.
+  # Building the C++ extension. nanobind, OpenMP and DOLFINx's CMake package
+  # (installed with fenics-dolfinx above) are all CMakeLists.txt looks for; vcpkg
+  # is honoured if VCPKG_ROOT happens to be set and is not needed.
   - cmake
   - ninja
   - pkg-config

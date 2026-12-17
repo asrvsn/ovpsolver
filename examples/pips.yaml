@@ -102,27 +102,36 @@ solver:
     petsc_options:
       snes_type: newtonls
       snes_linesearch_type: cp
-      # The state/static split, as PETSc options; see ./tips.yaml for what each entry does (the static tolerance holds the constraints, so it is not a speed knob), and for the direct solve it replaces.
-      ksp_type: preonly
-      pc_type: fieldsplit
-      pc_fieldsplit_type: schur
-      pc_fieldsplit_schur_fact_type: full
-      pc_fieldsplit_schur_precondition: a11
-      fieldsplit_state_ksp_type: preonly
-      fieldsplit_state_pc_type: lu
-      fieldsplit_state_pc_factor_mat_solver_type: petsc
-      fieldsplit_static_ksp_type: gmres
-      fieldsplit_static_ksp_pc_side: right
-      fieldsplit_static_ksp_gmres_restart: 50
-      fieldsplit_static_ksp_rtol: 1.0e-8
-      fieldsplit_static_ksp_max_it: 500
-      fieldsplit_static_pc_type: cholesky
-      fieldsplit_static_pc_factor_mat_solver_type: mumps
+      # Direct: one MUMPS LU of the whole system, the Jacobian and its factorization once per rate solve (a chord Newton). See ./tips.yaml for what each entry does, and for the state/static split commented below, whose factorization takes about a third of the memory.
+      ksp_type: gmres
+      ksp_pc_side: right
+      ksp_rtol: 1.0e-8
+      ksp_max_it: 50
+      pc_type: lu
+      pc_factor_mat_solver_type: mumps
+      snes_lag_jacobian: 100
+      snes_lag_preconditioner: 100
+      # The state/static split:
+      # ksp_type: preonly
+      # pc_type: fieldsplit
+      # pc_fieldsplit_type: schur
+      # pc_fieldsplit_schur_fact_type: full
+      # pc_fieldsplit_schur_precondition: a11
+      # fieldsplit_state_ksp_type: preonly
+      # fieldsplit_state_pc_type: lu
+      # fieldsplit_state_pc_factor_mat_solver_type: petsc
+      # fieldsplit_static_ksp_type: gmres
+      # fieldsplit_static_ksp_pc_side: right
+      # fieldsplit_static_ksp_gmres_restart: 50
+      # fieldsplit_static_ksp_rtol: 1.0e-8
+      # fieldsplit_static_ksp_max_it: 500
+      # fieldsplit_static_pc_type: cholesky
+      # fieldsplit_static_pc_factor_mat_solver_type: mumps
       # # Block low-rank compression of the static factorization.
       # fieldsplit_static_mat_mumps_icntl_35: 2
       # fieldsplit_static_mat_mumps_cntl_7: 1.0e-8
-      snes_lag_jacobian: 1
-      snes_lag_preconditioner: 100
+      # snes_lag_jacobian: 1
+      # snes_lag_preconditioner: 100
 
   # Here, as documented below, the irreversible step advances the polymerization kinetics which both alters the free energy of mixing and defines the sol-gel split.
   irreversible_step:

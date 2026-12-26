@@ -14,15 +14,16 @@ and integration domains, by the module's other half (``src/h1_facet_traces.cpp``
 ``create_facet_trace_sparsity_pattern_block``), which couples at a facet only
 the dofs it is given as spanning each argument's trace there; and dolfinx's
 assembler fills the matrix as it fills its own (:func:`create_h1_facet_trace_matrix`,
-:class:`H1FacetTraceNonlinearProblem`).
+:class:`H1FacetTraceNonlinearProblem`), on one rank over its blocks in parallel
+(:func:`assemble_residual`, :func:`assemble_jacobian`).
 
 Nothing in this module is particular to ovpsolver: it is written against
 dolfinx, basix and UFL alone, as dolfinx would have it. In dolfinx itself the
-form compiler would be the place for the rule: FFCx already drops a basis
-function that vanishes on a facet from its tables, so it knows which entries of
-each element tensor it can write. Exported per integral, that would let
-dolfinx's sparsity builder leave out the rest, for every form, with no reading
-of the UFL after the fact; and the assembler would not need the safeguards below.
+form compiler would be the place for the rule: FFCx tabulates a basis function
+that vanishes on a facet as exact zeros, so its tables say which entries of each
+element tensor can be nonzero. Exported per integral, that would let dolfinx's
+sparsity builder leave out the rest, for every form, with no reading of the UFL
+after the fact; and the assembler would not need the safeguards below.
 
 How the matrix is kept safe
 ---------------------------
@@ -43,6 +44,14 @@ so
 * a nonzero outside the pattern is an error PETSc reports, raised by
   :func:`raising_petsc_errors`. dolfinx's release build does not check what
   ``MatSetValuesLocal`` returns, and would otherwise drop the value silently.
+
+The parallel assembly writes the matrix's arrays without going through PETSc,
+and applies the last two rules itself.
+
+Some of this repeats dolfinx's own code, or relies on what its public interface
+does not promise. Each such place, here, in the C++ and in the solver, is marked
+``Tracks dolfinx 0.11``, with what it follows and whether a change to that would
+be noticed. On an upgrade, search for the phrase.
 """
 
 from __future__ import annotations
@@ -56,15 +65,23 @@ import ufl
 from dolfinx import cpp as _cpp
 from dolfinx import fem
 from dolfinx.fem import petsc as fem_petsc
+from dolfinx.la import petsc as la_petsc
 from petsc4py import PETSc
 from ufl.algorithms.analysis import extract_type
 
 from ..ovpsolver_ext import (
+    assemble_block_matrix_seqaij_omp,
+    assemble_block_vector_omp,
     create_facet_trace_sparsity_pattern_block,
-    insert_pattern_zeros,
     pop_petsc_error_recorder,
     push_petsc_error_recorder,
 )
+
+#: The most a thread holds of a form's packed coefficients when blocks are assembled
+#: in parallel: it packs and assembles a run of cells or facets of this size at a
+#: time. Short enough for the packed values to stay in a core's cache until they are
+#: read, and long enough that setting up a run costs nothing beside it.
+MAX_PACKED_BYTES = 2**19
 
 #: What reads a function beyond its value on the facet: a spatial derivative has
 #: a normal part the facet's dofs do not determine, an average over the cell
@@ -237,6 +254,9 @@ def block_local_to_global(stacked: np.ndarray, spaces: Sequence[fem.FunctionSpac
     addresses them by local index, and they are left out, as dolfinx's own map
     leaves them out."""
 
+    # Tracks dolfinx 0.11: both numberings, the first from ``SparsityPattern``'s
+    # block constructor, the second from ``create_matrix_block``
+    # (``cpp/dolfinx/fem/petsc.h``). The tests compare the maps with dolfinx's.
     owned = [space.dofmap.index_map.size_local * space.dofmap.index_map_bs for space in spaces]
     ghosts = [space.dofmap.index_map.num_ghosts * space.dofmap.index_map_bs for space in spaces]
     owned_at = np.cumsum([0, *owned])
@@ -297,6 +317,8 @@ def create_h1_facet_trace_matrix(
         [[None if a is None else a._cpp_object for a in row] for row in compiled],
         trace_dofs,
     )
+    # Tracks dolfinx 0.11: from here to ``setLGMap``, ``create_matrix_block``
+    # (``cpp/dolfinx/fem/petsc.h``). The tests compare the matrix with dolfinx's.
     comm = next(a for row in compiled for a in row if a is not None).mesh.comm
     matrix = _cpp.la.petsc.create_matrix(
         comm, pattern, None if kind == PETSc.Vec.Type.MPI else kind
@@ -316,7 +338,13 @@ def create_h1_facet_trace_matrix(
         )
     matrix.setLGMap(row_map, column_map)
     matrix.setOption(PETSc.Mat.Option.IGNORE_ZERO_ENTRIES, False)
-    insert_pattern_zeros(matrix.handle, pattern)
+    # Stores an explicit zero at every entry of the rows this rank owns.
+    edges, offsets = pattern.graph
+    offsets = offsets[: pattern.index_map(0).size_local + 1]
+    stored = pattern.index_map(1).local_to_global(edges[: offsets[-1]])
+    matrix.setPreallocationCSR(
+        (offsets.astype(PETSc.IntType), stored.astype(PETSc.IntType))
+    )
     for option in (
         PETSc.Mat.Option.NEW_NONZERO_ALLOCATION_ERR,
         PETSc.Mat.Option.KEEP_NONZERO_PATTERN,
@@ -326,19 +354,134 @@ def create_h1_facet_trace_matrix(
     return matrix
 
 
+def assemble_residual(
+    _snes: PETSc.SNES,
+    x: PETSc.Vec,
+    b: PETSc.Vec,
+    u: fem.Function | Sequence[fem.Function],
+    residual: fem.Form | Sequence[fem.Form],
+    jacobian: fem.Form | Sequence[Sequence[fem.Form | None]],
+    bcs: Sequence[fem.DirichletBC],
+    _blocks: tuple | None = None,
+    entity_maps: Sequence = (),
+) -> None:
+    """dolfinx's :func:`~dolfinx.fem.petsc.assemble_residual`, for a block of
+    forms in one vector and no Dirichlet conditions: without the lifting, for
+    which dolfinx packs the coefficients of the whole Jacobian even when there is
+    nothing to lift, and with a block's coefficients packed only while it is
+    assembled, where dolfinx packs every block's before it assembles the first.
+    On one rank the blocks are assembled in parallel, each a run of cells or
+    facets at a time (:data:`MAX_PACKED_BYTES`), for which a form with functions
+    on a submesh needs the ``entity_maps`` it was compiled with. Anything else is
+    dolfinx's."""
+
+    if bcs or _blocks is None:
+        return fem_petsc.assemble_residual(
+            _snes, x, b, u, residual, jacobian, bcs, _blocks
+        )
+    # Tracks dolfinx 0.11: ``fem.petsc.assemble_residual``, less the lifting and
+    # ``set_bc``, which without conditions change nothing. ``_ghost_update``,
+    # ``_zero_vector`` and ``_blocks`` (a block vector's owned offsets, then its
+    # ghost offsets) are private to dolfinx. The tests compare the residual with
+    # dolfinx's.
+    la_petsc._ghost_update(x, PETSc.InsertMode.INSERT, PETSc.ScatterMode.FORWARD)
+    fem_petsc.assign(x, u)
+    b.setAttr("_blocks", _blocks)
+    la_petsc._zero_vector(b)
+    if b.comm.size == 1:
+        with b.localForm() as b_local:
+            assemble_block_vector_omp(
+                b_local.array_w,
+                [
+                    (form._cpp_object, first)
+                    for form, first in zip(residual, _blocks[0][:-1], strict=True)
+                ],
+                [entity_map._cpp_object for entity_map in entity_maps],
+                MAX_PACKED_BYTES,
+            )
+    else:
+        # Tracks dolfinx 0.11: ``assemble_vector`` only zips over ``coeffs``, so
+        # each block is packed as it is reached. Indexing them would raise here;
+        # collecting them first would only cost the memory again.
+        fem_petsc.assemble_vector(
+            b, residual, coeffs=(fem.pack_coefficients(form) for form in residual)
+        )
+    la_petsc._ghost_update(b, PETSc.InsertMode.ADD, PETSc.ScatterMode.REVERSE)
+    la_petsc._ghost_update(b, PETSc.InsertMode.INSERT, PETSc.ScatterMode.FORWARD)
+
+
+def assemble_jacobian(
+    _snes: PETSc.SNES,
+    x: PETSc.Vec,
+    J: PETSc.Mat,
+    P_mat: PETSc.Mat,
+    u: fem.Function | Sequence[fem.Function],
+    jacobian: fem.Form | Sequence[Sequence[fem.Form | None]],
+    preconditioner: fem.Form | Sequence[Sequence[fem.Form | None]] | None,
+    bcs: Sequence[fem.DirichletBC],
+    entity_maps: Sequence = (),
+) -> None:
+    """dolfinx's :func:`~dolfinx.fem.petsc.assemble_jacobian`, under
+    :func:`raising_petsc_errors`, and with the blocks of a ``seqaij`` matrix
+    without Dirichlet conditions assembled in parallel, straight into its arrays,
+    as :func:`assemble_residual` assembles a vector's. The preconditioner need not
+    be a matrix of the Jacobian's kind."""
+
+    # Tracks dolfinx 0.11: ``fem.petsc.assemble_jacobian``. A block starts at its
+    # fields' owned offsets, as ``create_matrix_block`` lays them out on one rank;
+    # without conditions there is no diagonal to set. The tests compare the
+    # matrices with dolfinx's.
+    la_petsc._ghost_update(x, PETSc.InsertMode.INSERT, PETSc.ScatterMode.FORWARD)
+    fem_petsc.assign(x, u)
+    for matrix, forms in ((J, jacobian), (P_mat, preconditioner)):
+        if forms is None:
+            continue
+        with raising_petsc_errors("assembling the Jacobian"):
+            matrix.zeroEntries()
+            if (
+                bcs
+                or not isinstance(forms, Sequence)
+                or matrix.getType() != PETSc.Mat.Type.SEQAIJ
+            ):
+                fem_petsc.assemble_matrix(matrix, forms, bcs, diag=1.0)
+            else:
+                rows, columns = (
+                    np.cumsum(
+                        [0]
+                        + [
+                            space.dofmap.index_map.size_local * space.dofmap.index_map_bs
+                            for space in fem.extract_function_spaces(forms, index)
+                        ]
+                    )
+                    for index in (0, 1)
+                )
+                assemble_block_matrix_seqaij_omp(
+                    matrix.handle,
+                    [
+                        (form._cpp_object, rows[i], columns[j])
+                        for i, row in enumerate(forms)
+                        for j, form in enumerate(row)
+                        if form is not None and form.integral_types
+                    ],
+                    [entity_map._cpp_object for entity_map in entity_maps],
+                    MAX_PACKED_BYTES,
+                )
+            matrix.assemble()
+
+
 class H1FacetTraceNonlinearProblem(fem_petsc.NonlinearProblem):
     """dolfinx's :class:`~dolfinx.fem.petsc.NonlinearProblem`, assembling its
     Jacobian (and preconditioner) into :func:`create_h1_facet_trace_matrix`'s
-    matrix, under :func:`raising_petsc_errors`.
+    matrix, with :func:`assemble_residual` and :func:`assemble_jacobian`.
 
     For block forms in one matrix (``kind`` ``None``, ``"mpi"`` or a PETSc type
     other than nest and IS); anything else gets dolfinx's matrix. dolfinx creates
     its matrices inside its constructor, and creating its matrix only to
     discard it would allocate every entry this one leaves out. So the
     constructor is dolfinx 0.11's, step for step, except where it creates the
-    matrices and where it sets the Jacobian callback, and in tidying the options
-    database even when PETSc refuses an option; it has to follow dolfinx's
-    through an upgrade.
+    matrices and where it sets the residual and Jacobian callbacks, and in
+    tidying the options database even when PETSc refuses an option; it has to
+    follow dolfinx's through an upgrade.
     """
 
     def __init__(
@@ -356,6 +499,11 @@ class H1FacetTraceNonlinearProblem(fem_petsc.NonlinearProblem):
         jit_options: dict | None = None,
         entity_maps: Sequence | None = None,
     ) -> None:
+        # Tracks dolfinx 0.11: ``NonlinearProblem.__init__``, copied but for the
+        # exceptions above. Nothing notices when dolfinx's changes, so compare the
+        # two on every upgrade. The attributes are private, and are all that its
+        # properties, ``solve`` and ``__del__`` read: one it adds has to be set here.
+        #
         # dolfinx's __del__ destroys these, and would fail on a constructor that
         # raised before setting them.
         self._snes = self._A = self._P_mat = self._b = self._x = None
@@ -389,23 +537,31 @@ class H1FacetTraceNonlinearProblem(fem_petsc.NonlinearProblem):
         self._b = fem_petsc.create_vector(fem.extract_function_spaces(self.F), kind=vector_kind)
         self._x = fem_petsc.create_vector(fem.extract_function_spaces(self.F), kind=vector_kind)
 
+        # Tracks dolfinx 0.11: the callbacks' keywords are dolfinx's, and the entity
+        # maps, which its compiled forms do not keep. It registers its callbacks in
+        # its constructor only; wherever else it came to, such as a setter for the
+        # conditions, it would put its own back in place of these, and only the
+        # speed would show it.
         self._snes = PETSc.SNES().create(self.A.comm)
         jacobian_ctx = {
             "u": self.u,
             "jacobian": self.J,
             "preconditioner": self.preconditioner,
             "bcs": bcs,
+            "entity_maps": entity_maps or (),
         }
 
-        def assemble_jacobian(*arguments, **keywords) -> None:
-            with raising_petsc_errors("assembling the Jacobian"):
-                fem_petsc.assemble_jacobian(*arguments, **keywords)
-
         self.solver.setJacobian(assemble_jacobian, self.A, self.P_mat, kargs=jacobian_ctx)
-        function_ctx = {"u": self.u, "residual": self.F, "jacobian": self.J, "bcs": bcs}
+        function_ctx = {
+            "u": self.u,
+            "residual": self.F,
+            "jacobian": self.J,
+            "bcs": bcs,
+            "entity_maps": entity_maps or (),
+        }
         if (blocks := self.b.getAttr("_blocks")) is not None:
             function_ctx["_blocks"] = blocks
-        self.solver.setFunction(fem_petsc.assemble_residual, self.b, kargs=function_ctx)
+        self.solver.setFunction(assemble_residual, self.b, kargs=function_ctx)
 
         if petsc_options_prefix == "":
             raise ValueError("PETSc options prefix cannot be empty.")
@@ -450,6 +606,8 @@ def raising_petsc_errors(what: str) -> Iterator[None]:
     own first error.
     """
 
+    # Tracks dolfinx 0.11: needed for as long as its release build leaves that code
+    # unchecked (``cpp/dolfinx/la/petsc.h``, under ``NDEBUG``).
     push_petsc_error_recorder()
     try:
         yield

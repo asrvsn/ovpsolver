@@ -198,6 +198,8 @@ class PhaseFieldSolver:
         :attr:`BuiltProblem.mechanical`, which the matrix rows follow.
         """
 
+        # Tracks dolfinx 0.11: ``_blocks``, the private attribute in which a block
+        # vector keeps its layout, the owned offsets and then the ghost offsets.
         owned, _ = problem.x.getAttr("_blocks")
         start, _ = problem.x.getOwnershipRange()
         halves: dict[str, list[np.ndarray]] = {"state": [], "static": []}

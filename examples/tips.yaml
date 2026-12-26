@@ -75,8 +75,8 @@ solver:
     excess_rayleighian_rtol: null
     petsc_options:
       snes_type: newtonls
-      # This is a genuine gradient-flow problem, so critical-point is appropriate.
-      snes_linesearch_type: cp
+      # Backtracking accepts a full Newton step in one residual evaluation; critical-point (cp) assumes a gradient and always pays at least two, while the coupled transport and potential rows are not derivatives of a scalar potential.
+      snes_linesearch_type: bt
       # Everything here is a PETSc option, handed to PETSc verbatim under this solve's prefix (ovp_rate_). The fieldsplit_state_ and fieldsplit_static_ entries are PETSc's own namespacing for the two halves of a field split; only the half names are ours, taken from the element types.
       # Two ways to solve each Newton step's linear system; keep exactly one of the two blocks below uncommented.
       #

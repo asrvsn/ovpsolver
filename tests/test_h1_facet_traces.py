@@ -14,6 +14,7 @@ shared-facet ghosts there.
 
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
 
 import basix.ufl
@@ -24,8 +25,10 @@ import ufl
 import yaml
 from dolfinx import fem
 from dolfinx import mesh as dmesh
+from dolfinx.common import list_timings
 from dolfinx.fem import petsc as fem_petsc
 from mpi4py import MPI
+from petsc4py import PETSc
 
 import ovpsolver.fem.h1_facet_traces as h1_facet_traces
 from ovpsolver import mesh as ovp_mesh
@@ -290,15 +293,25 @@ def test_kind_mpi_is_no_petsc_error():
     matrix.destroy()
 
 
-def test_nonlinear_problem():
+@pytest.mark.parametrize("with_bc", [False, True], ids=["no_bcs", "with_bc"])
+@pytest.mark.parametrize("cell", ["triangle", "tetrahedron", "hexahedron"])
+def test_nonlinear_problem(cell, with_bc, monkeypatch):
     """The problem creates the facet-trace matrix under dolfinx's options
-    prefix, and its Jacobian is dolfinx's, entry for entry and with an unchanged
-    pattern, across re-assemblies at changing states with a Dirichlet
-    condition."""
+    prefix, and both its residual and its Jacobian match dolfinx's, entry for
+    entry and with an unchanged pattern, across re-assemblies at changing
+    states (with and without Dirichlet conditions, skipping ``apply_lifting``
+    when ``bcs`` is empty). Each entity is packed and assembled on its own, the
+    shortest run a block can be cut into.
 
-    mesh = MESHES["triangle"]()
+    In three dimensions a facet integral also reads the mesh's facet
+    permutations, which dolfinx creates at the first assembly that needs them:
+    here the problem's own, since nothing has assembled on the mesh before."""
+
+    monkeypatch.setattr(h1_facet_traces, "MAX_PACKED_BYTES", 1)
+    mesh = MESHES[cell]()
+    dim = mesh.geometry.dim
     n = ufl.FacetNormal(mesh)
-    velocities = fem.functionspace(mesh, ("Lagrange", 2, (2,)))
+    velocities = fem.functionspace(mesh, ("Lagrange", 2, (dim,)))
     pressures = fem.functionspace(mesh, ("DG", 0))
     u, p = fem.Function(velocities), fem.Function(pressures)
     v, q = ufl.TestFunction(velocities), ufl.TestFunction(pressures)
@@ -307,29 +320,190 @@ def test_nonlinear_problem():
         + ufl.jump(p) * ufl.dot(v("+"), n("+")) * ufl.dS,
         p * q * ufl.dx + ufl.jump(q) * ufl.dot(u("+"), n("+")) * ufl.dS,
     ]
-    mesh.topology.create_connectivity(1, 2)
-    boundary = fem.locate_dofs_topological(
-        velocities, 1, dmesh.exterior_facet_indices(mesh.topology)
-    )
-    bc = fem.dirichletbc(np.array([0.0, 0.0], dtype=np.float64), boundary, velocities)
+    bcs = []
+    if with_bc:
+        mesh.topology.create_connectivity(dim - 1, dim)
+        boundary = fem.locate_dofs_topological(
+            velocities, dim - 1, dmesh.exterior_facet_indices(mesh.topology)
+        )
+        bcs = [fem.dirichletbc(np.zeros(dim, dtype=np.float64), boundary, velocities)]
     problem = h1_facet_traces.H1FacetTraceNonlinearProblem(
-        residual, [u, p], bcs=[bc], kind="mpi", petsc_options_prefix="custom_"
+        residual, [u, p], bcs=bcs, kind="mpi", petsc_options_prefix="custom_"
     )
     assert problem.A.getOptionsPrefix() == "custom_A_"
 
     reference = fem_petsc.create_matrix(problem.J, kind="mpi")
+    reference_b = fem_petsc.create_vector(fem.extract_function_spaces(problem.F), kind="mpi")
     stored = problem.A.getInfo()["nz_used"]
+    real_apply_lifting = fem_petsc.apply_lifting
     for scale in (0.0, 1.5, 0.0, -2.0):
         u.x.array[:] = scale
         p.x.array[:] = 1.0 + scale
         fem_petsc.assign([u, p], problem.x)
+        if not with_bc:
+            monkeypatch.setattr(
+                fem_petsc,
+                "apply_lifting",
+                lambda *args, **kwargs: pytest.fail("apply_lifting called with empty bcs"),
+            )
+        problem.solver.computeFunction(problem.x, problem.b)
+        monkeypatch.setattr(fem_petsc, "apply_lifting", real_apply_lifting)
+        fem_petsc.assemble_residual(
+            problem.solver,
+            problem.x,
+            reference_b,
+            [u, p],
+            problem.F,
+            problem.J,
+            bcs,
+            reference_b.getAttr("_blocks"),
+        )
+        assert np.array_equal(problem.b.array_r, reference_b.array_r)
+
+        # The state is what a preconditioner compares to know it has to be rebuilt.
+        state = problem.A.stateGet()
         problem.solver.computeJacobian(problem.x, problem.A)
+        assert problem.A.stateGet() > state
         reference.zeroEntries()
-        fem_petsc.assemble_matrix(reference, problem.J, bcs=[bc], diag=1.0)
+        fem_petsc.assemble_matrix(reference, problem.J, bcs=bcs, diag=1.0)
         reference.assemble()
         require_same_matrix(problem.A, reference)
         assert problem.A.getInfo()["nz_used"] == stored
     reference.destroy()
+    reference_b.destroy()
+
+
+def test_preconditioner_with_absent_blocks():
+    """A preconditioner stated apart from the Jacobian, with blocks it leaves out,
+    is assembled with it, and each matrix is dolfinx's for its own blocks."""
+
+    _, blocks = facet_blocks(MESHES["triangle"]())
+    unknowns = [
+        fem.Function(blocks[i][i].arguments()[1].ufl_function_space()) for i in range(2)
+    ]
+    problem = h1_facet_traces.H1FacetTraceNonlinearProblem(
+        [ufl.inner(u, ufl.TestFunction(u.function_space)) * ufl.dx for u in unknowns],
+        unknowns,
+        J=blocks,
+        P=[[blocks[0][0], None], [None, blocks[1][1]]],
+        kind="mpi",
+        petsc_options_prefix="preconditioned_",
+    )
+    problem.solver.computeJacobian(problem.x, problem.A, problem.P_mat)
+    for matrix, forms in (
+        (problem.A, problem.J),
+        (problem.P_mat, problem.preconditioner),
+    ):
+        reference = fem_petsc.create_matrix(forms, kind="mpi")
+        fem_petsc.assemble_matrix(reference, forms)
+        reference.assemble()
+        require_same_matrix(matrix, reference)
+        reference.destroy()
+
+
+@pytest.mark.parametrize("unlike", ["no_integrals", "nest"])
+def test_preconditioner_unlike_the_jacobian(unlike):
+    """The preconditioner is assembled as what it is, whatever the Jacobian is:
+    with no integral in any block, or in a matrix of another type."""
+
+    _, blocks = facet_blocks(MESHES["triangle"]())
+    compiled = fem.form(blocks)
+    matrix = h1_facet_traces.create_h1_facet_trace_matrix(blocks, compiled)
+    if unlike == "no_integrals":
+        preconditioner = [[ufl.ZeroBaseForm(a.arguments()) for a in row] for row in blocks]
+        compiled_preconditioner = fem.form(preconditioner)
+        P_mat = h1_facet_traces.create_h1_facet_trace_matrix(
+            preconditioner, compiled_preconditioner
+        )
+    else:
+        compiled_preconditioner = compiled
+        P_mat = fem_petsc.create_matrix(compiled, kind="nest")
+    unknowns = [
+        fem.Function(blocks[i][i].arguments()[1].ufl_function_space()) for i in range(2)
+    ]
+    x = fem_petsc.create_vector([u.function_space for u in unknowns], kind="mpi")
+    h1_facet_traces.assemble_jacobian(
+        None, x, matrix, P_mat, unknowns, compiled, compiled_preconditioner, []
+    )
+    for computed, forms in ((matrix, compiled), (P_mat, compiled_preconditioner)):
+        reference = fem_petsc.create_matrix(forms, kind="mpi")
+        fem_petsc.assemble_matrix(reference, forms)
+        reference.assemble()
+        product, reference_product = x.duplicate(), x.duplicate()
+        x.set(1.0)
+        computed.mult(x, product)
+        reference.mult(x, reference_product)
+        assert np.allclose(product.array_r, reference_product.array_r, rtol=1e-12, atol=1e-12)
+        assert (product.norm() == 0.0) == (forms is not compiled)
+
+
+@pytest.mark.skipif(COMM.size > 1, reason="blocks are assembled in parallel on one rank")
+def test_parallel_assembly_starts_no_timer(capfd):
+    """The blocks assembled in parallel start no dolfinx ``Timer``. All of a
+    process's timers write to one log without a lock, so two threads starting one
+    corrupt it, which no comparison of what they assemble would show."""
+
+    def timings() -> str:
+        list_timings(COMM)
+        ctypes.CDLL(None).fflush(None)  # C++ prints it, into a buffer of its own
+        return capfd.readouterr().out
+
+    _, blocks = facet_blocks(MESHES["triangle"]())
+    compiled = fem.form(blocks)
+    matrix = h1_facet_traces.create_h1_facet_trace_matrix(blocks, compiled)
+    unknowns = [
+        fem.Function(blocks[i][i].arguments()[1].ufl_function_space()) for i in range(2)
+    ]
+    residual = fem.form(
+        [ufl.inner(u, ufl.TestFunction(u.function_space)) * ufl.dx for u in unknowns]
+    )
+    x, b = (
+        fem_petsc.create_vector([u.function_space for u in unknowns], kind="mpi")
+        for _ in range(2)
+    )
+    # Created on first use, under a timer, and by the assembly before its threads start.
+    unknowns[0].function_space.mesh.topology.create_entity_permutations()
+    before = timings()
+    h1_facet_traces.assemble_residual(
+        None, x, b, unknowns, residual, compiled, [], b.getAttr("_blocks")
+    )
+    h1_facet_traces.assemble_jacobian(None, x, matrix, matrix, unknowns, compiled, None, [])
+    assert timings() == before
+    fem_petsc.assemble_matrix(fem_petsc.create_matrix(compiled), compiled)
+    assert timings() != before
+
+
+@pytest.mark.skipif(COMM.size > 1, reason="blocks are assembled in parallel on one rank")
+def test_blocks_that_do_not_fit_are_refused():
+    """A block placed outside the vector or the matrix, or without a form, is
+    refused before anything is written, and so is a missing entity map."""
+
+    _, blocks = facet_blocks(MESHES["triangle"]())
+    compiled = fem.form(blocks)
+    matrix = h1_facet_traces.create_h1_facet_trace_matrix(blocks, compiled)
+    a = compiled[1][1]._cpp_object
+    space = blocks[1][1].arguments()[0].ufl_function_space()
+    linear = fem.form(ufl.TestFunction(space) * ufl.dx)._cpp_object
+    size, dofs = matrix.getSize()[0], space.dofmap.index_map.size_local
+    b = np.zeros(size)
+    for form, first in ((linear, -1), (linear, size - dofs + 1), (None, 0)):
+        with pytest.raises(ValueError):
+            h1_facet_traces.assemble_block_vector_omp(b, [(form, first)], [], 1)
+    for form, row, column in (
+        (a, -1, 0),
+        (a, size - dofs + 1, 0),
+        (a, 0, size - dofs + 1),
+        (None, 0, 0),
+    ):
+        with pytest.raises(ValueError):
+            h1_facet_traces.assemble_block_matrix_seqaij_omp(
+                matrix.handle, [(form, row, column)], [], 1
+            )
+    with pytest.raises(ValueError):
+        h1_facet_traces.assemble_block_vector_omp(b, [(linear, 0)], [None], 1)
+    with pytest.raises(ValueError):
+        h1_facet_traces.assemble_block_matrix_seqaij_omp(matrix.handle, [(a, 0, 0)], [None], 1)
+    assert not b.any() and matrix.norm() == 0.0
 
 
 def test_nonzero_outside_the_pattern_is_refused(monkeypatch):
@@ -346,6 +520,16 @@ def test_nonzero_outside_the_pattern_is_refused(monkeypatch):
     with pytest.raises(RuntimeError, match="New nonzero"):
         with h1_facet_traces.raising_petsc_errors("assembling"):
             fem_petsc.assemble_matrix(matrix, compiled)
+    if matrix.getType() == PETSc.Mat.Type.SEQAIJ:
+        matrix.zeroEntries()
+        unknowns = [
+            fem.Function(blocks[i][i].arguments()[1].ufl_function_space()) for i in range(2)
+        ]
+        with pytest.raises(RuntimeError, match="New nonzero"):
+            h1_facet_traces.assemble_jacobian(
+                None, matrix.createVecRight(), matrix, matrix, unknowns, compiled, None, []
+            )
+    matrix.destroy()
 
 
 ## The rate Jacobian of a mixture
@@ -408,10 +592,23 @@ def test_rate_jacobian(system_class, spec_name, mesh_h, mesh_algorithm, tmp_path
     problem = solver.rate_problem
     unknowns = [unknown.function for unknown in solver.built.mechanical]
     reference = fem_petsc.create_matrix(problem.J, kind="mpi")
+    reference_b = fem_petsc.create_vector(fem.extract_function_spaces(problem.F), kind="mpi")
     stored = []
     for tie in (False, True):
         random_state(system, solver, np.random.default_rng(1), tie=tie)
         fem_petsc.assign(unknowns, problem.x)
+        problem.solver.computeFunction(problem.x, problem.b)
+        fem_petsc.assemble_residual(
+            problem.solver,
+            problem.x,
+            reference_b,
+            unknowns,
+            problem.F,
+            problem.J,
+            [],
+            reference_b.getAttr("_blocks"),
+        )
+        assert np.array_equal(problem.b.array_r, reference_b.array_r)
         problem.solver.computeJacobian(problem.x, problem.A)
         reference.zeroEntries()
         fem_petsc.assemble_matrix(reference, problem.J)
@@ -419,3 +616,5 @@ def test_rate_jacobian(system_class, spec_name, mesh_h, mesh_algorithm, tmp_path
         require_same_matrix(problem.A, reference)
         stored.append(problem.A.getInfo()["nz_used"])
     assert stored[0] == stored[1]
+    reference.destroy()
+    reference_b.destroy()

@@ -33,7 +33,11 @@ dependencies:
   - tqdm
 
   # FEniCSx, and the PETSc bindings the solver drives directly
-  - fenics-dolfinx>=0.10.0
+  # The minor version is pinned because fem/h1_facet_traces.py follows 0.11's
+  # constructor and callbacks step for step, and the C++ extension compiles
+  # dolfinx's assembler into itself: after any change of version, rebuild it.
+  # Each place that has to follow dolfinx is marked "Tracks dolfinx 0.11".
+  - fenics-dolfinx=0.11
   - petsc4py
   - mpi4py
 

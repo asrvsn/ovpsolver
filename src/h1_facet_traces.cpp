@@ -6,37 +6,48 @@
 // by an H1 trace: the facet's closure dofs); this inserts what it is given, from
 // dolfinx's own forms, dofmaps and integration domains. Also what a matrix made
 // from such a pattern needs while dolfinx's assembler still adds whole element
-// tensors into it: the pattern stored before anything is assembled, and the
-// PETSc errors dolfinx's release build does not check recorded.
+// tensors into it, the PETSc errors dolfinx's release build does not check
+// recorded; and dolfinx's assembler run over the forms of a block in parallel,
+// a short run of cells or facets at a time, into a vector and into such a matrix.
 
 #include <dolfinx/common/IndexMap.h>
 #include <dolfinx/fem/DofMap.h>
 #include <dolfinx/fem/Form.h>
 #include <dolfinx/fem/FunctionSpace.h>
+#include <dolfinx/fem/assembler.h>
 #include <dolfinx/fem/sparsitybuild.h>
 #include <dolfinx/fem/utils.h>
 #include <dolfinx/la/SparsityPattern.h>
+#include <dolfinx/mesh/EntityMap.h>
 #include <dolfinx/mesh/cell_types.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <petscmat.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+namespace md = dolfinx::md;
 namespace nb = nanobind;
 
 namespace
@@ -45,6 +56,8 @@ using Form = dolfinx::fem::Form<double, double>;
 using dolfinx::fem::DofMap;
 using dolfinx::fem::IntegralType;
 using dolfinx::la::SparsityPattern;
+using dolfinx::mesh::EntityMap;
+static_assert(std::is_same_v<PetscScalar, double>, "real double precision forms only");
 
 /// The local dofs of a cell whose basis functions span one argument's trace
 /// on each local facet of the cell: row `f` of `(facets per cell, trace dofs)`.
@@ -117,6 +130,9 @@ SparsityPattern facet_trace_sparsity_pattern(
     }
   }
 
+  // Tracks dolfinx 0.11: `build_sparsity_pattern` (cpp/dolfinx/fem/utils.h), for
+  // one cell type, and how a form's integration domains store a facet. An
+  // integral type dolfinx adds is refused below rather than left out.
   SparsityPattern pattern(
       mesh->comm(),
       {dofmaps[0].get().index_map, dofmaps[1].get().index_map},
@@ -176,6 +192,10 @@ SparsityPattern create_facet_trace_sparsity_pattern_block(
   if (trace_dofs.size() != a.size())
     throw std::invalid_argument("facet trace dofs for every block of forms");
 
+  // Tracks dolfinx 0.11: `create_matrix_block` (cpp/dolfinx/fem/petsc.h), up to
+  // the finalised pattern. In C++ because dolfinx's binding of the block
+  // `SparsityPattern` constructor cannot be called from Python; where it can, only
+  // `facet_trace_sparsity_pattern` has to stay.
   const std::array V = dolfinx::fem::common_function_spaces(
       dolfinx::fem::extract_function_spaces(a));
   std::array<std::vector<int>, 2> bs_dofs;
@@ -221,43 +241,6 @@ SparsityPattern create_facet_trace_sparsity_pattern_block(
   return pattern;
 }
 
-/// Store an explicit zero at every entry of `pattern` in the matrix created
-/// from it, and assemble it, so that what the matrix stores is the pattern
-/// from the start rather than whatever its first assembly happens to write.
-void insert_pattern_zeros(std::uintptr_t handle, const SparsityPattern& pattern)
-{
-  Mat A = reinterpret_cast<Mat>(handle);
-  if (pattern.block_size(0) != 1 or pattern.block_size(1) != 1)
-    throw std::runtime_error("a pattern with unit block size only");
-
-  const auto [columns, offsets] = pattern.graph();
-  const std::vector<std::int64_t> global = pattern.column_indices();
-  const std::int64_t first = pattern.index_map(0)->local_range()[0];
-  std::vector<PetscInt> row_columns;
-  std::vector<PetscScalar> zeros;
-  for (std::int32_t row = 0; row < pattern.index_map(0)->size_local(); ++row)
-  {
-    row_columns.clear();
-    for (std::int64_t k = offsets[row]; k < offsets[row + 1]; ++k)
-      row_columns.push_back(static_cast<PetscInt>(global[columns[k]]));
-    if (row_columns.empty())
-      continue;
-    zeros.resize(std::max(zeros.size(), row_columns.size()), 0.0);
-    const PetscInt global_row = static_cast<PetscInt>(first + row);
-    if (MatSetValues(A, 1, &global_row, static_cast<PetscInt>(row_columns.size()),
-                     row_columns.data(), zeros.data(), INSERT_VALUES)
-        != PETSC_SUCCESS)
-    {
-      throw std::runtime_error("MatSetValues failed while storing the pattern");
-    }
-  }
-  if (MatAssemblyBegin(A, MAT_FINAL_ASSEMBLY) != PETSC_SUCCESS
-      or MatAssemblyEnd(A, MAT_FINAL_ASSEMBLY) != PETSC_SUCCESS)
-  {
-    throw std::runtime_error("MatAssembly failed while storing the pattern");
-  }
-}
-
 /// The first error PETSc reported in each open recording, innermost last.
 std::vector<std::string> recorded_errors;
 
@@ -276,6 +259,278 @@ PetscErrorCode record_petsc_error(MPI_Comm, int line, const char* function,
                              + (file ? file : "?") + ":" + std::to_string(line) + ")";
   }
   return error;
+}
+
+/// Call `assemble(k)` for every form of a block, on every OpenMP thread. The
+/// forms with the most cells and facets go first, so that none of them is left
+/// running alone at the end.
+///
+/// dolfinx packs and assembles a form from data it only reads, except the
+/// permutations of a mesh's entities, which it creates on the shared topology
+/// the first time a form asks for them; they are created here, before any
+/// thread reads them.
+void for_each_form(const std::vector<const Form*>& forms, auto assemble)
+{
+  // Tracks dolfinx 0.11: these permutations are all that packing and assembling a
+  // form create on what the forms share (cpp/dolfinx/fem/pack.h and
+  // assemble_*_impl.h). Anything dolfinx adds to that, such as a cache kept on a
+  // form or a mesh, is a data race here, which no test is sure to notice.
+  std::vector<std::size_t> entities(forms.size(), 0);
+  for (std::size_t k = 0; k < forms.size(); ++k)
+  {
+    const Form& form = *forms[k];
+    auto transforms = [](const auto& space)
+    { return space->element()->needs_dof_transformations(); };
+    if (form.needs_facet_permutations()
+        or std::ranges::any_of(form.function_spaces(), transforms))
+    {
+      form.mesh()->topology_mutable()->create_entity_permutations();
+      for (const auto& space : form.function_spaces())
+        space->mesh()->topology_mutable()->create_entity_permutations();
+    }
+    for (const auto& coefficient : form.coefficients())
+    {
+      const auto space = coefficient->function_space();
+      if (transforms(space))
+        space->mesh()->topology_mutable()->create_entity_permutations();
+    }
+    for (IntegralType type : form.integral_types())
+      for (int i = 0; i < form.num_integrals(type, 0); ++i)
+        entities[k] += form.domain(type, i, 0).size();
+  }
+  std::vector<std::size_t> order(forms.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::ranges::stable_sort(order, std::greater<>{},
+                           [&entities](std::size_t k) { return entities[k]; });
+
+  // An exception may not leave a parallel region: the first is kept, and what has
+  // not started is skipped.
+  std::atomic<bool> failed = false;
+  std::exception_ptr error;
+#pragma omp parallel for schedule(dynamic, 1)
+  for (std::size_t k = 0; k < order.size(); ++k)
+  {
+    if (failed)
+      continue;
+    try
+    {
+      assemble(order[k]);
+    }
+    catch (...)
+    {
+      if (not failed.exchange(true))
+        error = std::current_exception();
+    }
+  }
+  if (error)
+    std::rethrow_exception(error);
+}
+
+/// Call `assemble(part)` for a form cut into parts, one after another: each is
+/// the form over a run of consecutive cells or facets of one of its integrals,
+/// short enough that its coefficients pack into `max_packed_bytes` (or one cell or
+/// facet, if that is more). The runs are taken in the order dolfinx assembles the
+/// whole form in, so the sums are the same bit for bit.
+///
+/// dolfinx packs a form's coefficients for all of its cells and facets before it
+/// assembles any. Of a run they stay in the processor's cache between the two, and
+/// what a thread holds of them depends neither on the mesh nor on the form.
+///
+/// `entity_maps` are those the form was compiled with, which it does not keep.
+void for_each_part(const Form& form, const std::vector<const EntityMap*>& entity_maps,
+                   std::size_t max_packed_bytes, auto assemble)
+{
+  std::vector<std::reference_wrapper<const EntityMap>> maps;
+  for (const EntityMap* entity_map : entity_maps)
+  {
+    if (not entity_map)
+      throw std::invalid_argument("an entity map is missing");
+    maps.push_back(*entity_map);
+  }
+  const std::size_t packed = std::max(form.coefficient_offsets().back(), 1) * sizeof(double);
+
+  // Tracks dolfinx 0.11: the order `impl::assemble_vector` and
+  // `impl::assemble_matrix` take the integrals in, and how `pack_coefficients` and
+  // a form's integration domains store them. The tests compare with dolfinx's
+  // sums bit for bit. An integral type dolfinx adds is refused below.
+  std::size_t integrals_taken = 0;
+  for (IntegralType type :
+       {IntegralType::cell, IntegralType::interior_facet, IntegralType::exterior_facet,
+        IntegralType::vertex, IntegralType::ridge})
+  {
+    const std::size_t sides = type == IntegralType::interior_facet ? 2 : 1;
+    const std::size_t width = type == IntegralType::cell ? 1 : 2 * sides;
+    const std::size_t run
+        = width * std::max<std::size_t>(max_packed_bytes / (packed * sides), 1);
+    const int num_integrals = form.num_integrals(type, 0);
+    integrals_taken += num_integrals > 0;
+    for (int i = 0; i < num_integrals; ++i)
+    {
+      const std::span<const std::int32_t> entities = form.domain(type, i, 0);
+      for (std::size_t first = 0; first < entities.size(); first += run)
+      {
+        const auto part = entities.subspan(first, std::min(run, entities.size() - first));
+        std::map<std::tuple<IntegralType, int, int>, dolfinx::fem::integral_data<double>>
+            integral;
+        integral.try_emplace({type, 0, 0}, form.kernel(type, i, 0),
+                             std::vector(part.begin(), part.end()),
+                             form.active_coeffs(type, i));
+        assemble(Form(form.function_spaces(), std::move(integral), form.mesh(),
+                      form.coefficients(), form.constants(),
+                      form.needs_facet_permutations(), maps));
+      }
+    }
+  }
+  if (integrals_taken != form.integral_types().size())
+    throw std::runtime_error("unsupported integral type");
+}
+
+/// Whether the dofs of a form's argument, placed from `first` on, are all this
+/// rank's own and all lie within `size` rows, columns or entries.
+bool fits(const Form& form, int argument, std::int64_t first, std::int64_t size)
+{
+  const DofMap& dofmap = *form.function_spaces().at(argument)->dofmap();
+  return dofmap.index_map->num_ghosts() == 0 and first >= 0
+         and first + std::int64_t(dofmap.index_map_bs()) * dofmap.index_map->size_local()
+                 <= size;
+}
+
+/// Add each linear form's vector into its own slice of `b`, in parallel over
+/// `blocks`: a form, and where in `b` its first dof is. No two may share an entry;
+/// `b` is then what assembling them in turn gives, bit for bit. On one rank, where
+/// a slice has no ghosts.
+void assemble_block_vector_omp(
+    nb::ndarray<double, nb::ndim<1>, nb::c_contig, nb::device::cpu> b,
+    const std::vector<std::tuple<const Form*, std::int64_t>>& blocks,
+    const std::vector<const EntityMap*>& entity_maps, std::size_t max_packed_bytes)
+{
+  std::vector<const Form*> forms;
+  for (const auto& [form, first] : blocks)
+  {
+    if (not form or not fits(*form, 0, first, b.size()))
+      throw std::invalid_argument("a form, and a slice of the vector for it");
+    forms.push_back(form);
+  }
+  // Tracks dolfinx 0.11: its public `assemble_vector` starts no `Timer`, unlike its
+  // `assemble_matrix` (below), so it can be called from several threads. One added
+  // to it would be a data race here, which the tests look for.
+  for_each_form(forms,
+                [&, data = b.data(), size = b.size()](std::size_t k)
+                {
+                  const std::span slice
+                      = std::span(data, size).subspan(std::get<1>(blocks[k]));
+                  for_each_part(*forms[k], entity_maps, max_packed_bytes,
+                                [slice](const Form& part)
+                                { dolfinx::fem::assemble_vector(slice, part); });
+                });
+}
+
+/// Add each bilinear form's matrix into its own block of a `MATSEQAIJ` matrix
+/// whose pattern is already stored, in parallel over `blocks`: a form, and the row
+/// and the column of its first dofs. No two may share an entry; the matrix is then
+/// what assembling them in turn gives, bit for bit.
+///
+/// Written into the matrix's own arrays, because PETSc does not allow two
+/// threads to add values to one matrix, whatever entries they add to. What
+/// arrives outside the pattern is treated as PETSc is told to treat it
+/// (`MAT_IGNORE_ZERO_ENTRIES`, `MAT_NEW_NONZERO_ALLOCATION_ERR`): an exact zero
+/// is skipped and anything else is an error. The caller assembles the matrix
+/// afterwards, which tells PETSc that its values have changed.
+void assemble_block_matrix_seqaij_omp(
+    std::uintptr_t handle,
+    const std::vector<std::tuple<const Form*, std::int64_t, std::int64_t>>& blocks,
+    const std::vector<const EntityMap*>& entity_maps, std::size_t max_packed_bytes)
+{
+  Mat A = reinterpret_cast<Mat>(handle);
+  PetscBool is_seqaij = PETSC_FALSE;
+  PetscInt num_rows, num_columns;
+  const PetscInt *row_offsets, *stored_columns;
+  PetscScalar* values;
+  if (PetscObjectTypeCompare(reinterpret_cast<PetscObject>(A), MATSEQAIJ, &is_seqaij)
+          != PETSC_SUCCESS
+      or not is_seqaij or MatGetSize(A, &num_rows, &num_columns) != PETSC_SUCCESS
+      or MatSeqAIJGetCSRAndMemType(A, &row_offsets, &stored_columns, &values, nullptr)
+             != PETSC_SUCCESS)
+  {
+    throw std::invalid_argument("a MATSEQAIJ matrix only");
+  }
+  std::vector<const Form*> forms;
+  for (const auto& [form, row, column] : blocks)
+  {
+    if (not form or not fits(*form, 0, row, num_rows)
+        or not fits(*form, 1, column, num_columns))
+    {
+      throw std::invalid_argument("a form, and a block of the matrix for it");
+    }
+    forms.push_back(form);
+  }
+
+  auto assemble = [&](std::size_t k)
+  {
+    const Form& form = *forms[k];
+    const int bs0 = form.function_spaces()[0]->dofmap()->bs();
+    const int bs1 = form.function_spaces()[1]->dofmap()->bs();
+    auto add = [&, first_row = std::get<1>(blocks[k]), first_column = std::get<2>(blocks[k])](
+                   std::span<const std::int32_t> dofs0,
+                   std::span<const std::int32_t> dofs1, std::span<const double> element)
+    {
+      const double* value = element.data();
+      for (std::int32_t dof0 : dofs0)
+      {
+        for (int k0 = 0; k0 < bs0; ++k0)
+        {
+          const PetscInt row = first_row + bs0 * dof0 + k0;
+          const std::span stored(stored_columns + row_offsets[row],
+                                 stored_columns + row_offsets[row + 1]);
+          // The components of a dof are consecutive columns, so the entry after
+          // the last one found is tried before the row is searched.
+          auto entry = stored.end();
+          for (std::int32_t dof1 : dofs1)
+          {
+            for (int k1 = 0; k1 < bs1; ++k1, ++value)
+            {
+              if (*value == 0.0)
+                continue;
+              const PetscInt column = first_column + bs1 * dof1 + k1;
+              if (entry == stored.end() or ++entry == stored.end() or *entry != column)
+                entry = std::ranges::lower_bound(stored, column);
+              if (entry == stored.end() or *entry != column)
+              {
+                throw std::runtime_error("New nonzero at (" + std::to_string(row) + ", "
+                                         + std::to_string(column)
+                                         + "), outside the matrix's pattern");
+              }
+              values[row_offsets[row] + (entry - stored.begin())] += *value;
+            }
+          }
+        }
+      }
+      return 0;
+    };
+
+    // dolfinx's public assemble_matrix, step for step, but for the Timer it
+    // starts: a Timer writes to one log for the whole process, with no lock.
+    //
+    // Tracks dolfinx 0.11: `fem::assemble_matrix` (cpp/dolfinx/fem/assembler.h),
+    // and the `impl` function under it, which is not public. A change to that
+    // function's arguments does not compile; a step added to the public one is
+    // noticed only if it changes the matrix the tests compare with dolfinx's.
+    auto assemble_part = [&add](const Form& part)
+    {
+      const std::vector<double> constants = dolfinx::fem::pack_constants(part);
+      auto coefficients = dolfinx::fem::allocate_coefficient_storage(part);
+      dolfinx::fem::pack_coefficients(part, coefficients);
+      const std::span x = part.mesh()->geometry().x();
+      dolfinx::fem::impl::assemble_matrix<double, double, false>(
+          add, part,
+          md::mdspan<const double, md::extents<std::size_t, md::dynamic_extent, 3>>(
+              x.data(), x.size() / 3, 3),
+          std::span(constants), dolfinx::fem::make_coefficients_span(coefficients), {},
+          {});
+    };
+    for_each_part(form, entity_maps, max_packed_bytes, assemble_part);
+  };
+  for_each_form(forms, assemble);
 }
 
 } // namespace
@@ -316,8 +571,14 @@ void register_h1_facet_traces(nb::module_& m)
         "dolfinx's finalised sparsity pattern of a block of bilinear forms, "
         "except that each facet integral couples only each argument's trace "
         "dofs, given per local facet (None: every dof of the cell).");
-  m.def("insert_pattern_zeros", &insert_pattern_zeros, nb::arg("handle"),
-        nb::arg("pattern"),
-        "Store an explicit zero at every entry of the pattern a matrix was "
-        "created from, and assemble it.");
+  m.def("assemble_block_vector_omp", &assemble_block_vector_omp,
+        nb::arg("b").noconvert(), nb::arg("blocks"), nb::arg("entity_maps"),
+        nb::arg("max_packed_bytes"),
+        "Add each linear form's vector into its own slice of b, in parallel over "
+        "the blocks (form, first entry), on one rank.");
+  m.def("assemble_block_matrix_seqaij_omp", &assemble_block_matrix_seqaij_omp,
+        nb::arg("handle"), nb::arg("blocks"), nb::arg("entity_maps"),
+        nb::arg("max_packed_bytes"),
+        "Add each bilinear form's matrix into its own block of a MATSEQAIJ "
+        "matrix, in parallel over the blocks (form, first row, first column).");
 }

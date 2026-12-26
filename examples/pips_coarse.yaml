@@ -41,7 +41,7 @@ solver:
     excess_rayleighian_rtol: null
     petsc_options:
       snes_type: newtonls
-      snes_linesearch_type: cp
+      snes_linesearch_type: bt
       # Direct: one MUMPS LU of the whole system, the Jacobian and its factorization once per rate solve (a chord Newton). See ./tips.yaml for what each entry does, and for the state/static split commented below, whose factorization takes about a third of the memory.
       ksp_type: gmres
       ksp_pc_side: right

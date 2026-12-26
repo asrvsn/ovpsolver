@@ -41,8 +41,11 @@ solver:
       snes_type: newtonls
       snes_linesearch_type: bt
       # Direct: one MUMPS LU of the whole system, the Jacobian and its factorization once per rate solve (a chord Newton). See ./tips.yaml for what each entry does, and for the state/static split commented below, whose factorization takes about a third of the memory.
-      # At this size, check MUMPS's estimate (the log's "factorization ovp_rate_ mumps: ... MB estimated") against the machine before a long run; the split below is the fallback that fits.
-      ksp_type: gmres
+      # The factorization is in single precision, which this mesh (~984k cells) needs to fit a 128 GB instance: ~99 GiB at peak is projected, against ~158 GiB in double. The log's "factorization ovp_rate_ mumps: ... MB used" should read about 78,000; about 146,000 would be double.
+      # Only the preconditioner is single: the residuals, the Krylov iteration and every tolerance stay double, for 3-4 Krylov iterations per Newton step instead of 1.
+      pc_precision: single
+      # Flexible, which a single-precision factorization needs: gmres forms its solution by applying the factorization once more, unchecked, and so reports a residual orders of magnitude below the one it reached.
+      ksp_type: fgmres
       ksp_pc_side: right
       ksp_rtol: 1.0e-8
       ksp_max_it: 50
